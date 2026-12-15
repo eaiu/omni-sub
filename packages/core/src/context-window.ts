@@ -99,9 +99,15 @@ export function buildPromptPayload(input: PromptBuildInput): BuiltPromptPayload 
   const maxTokens = estimateMaxTokens(input.sourceText);
 
   if (input.preset === 'hy-mt3') {
-    // Hy-MT3 operates without a default system prompt; official templates use Chinese for ZH pairs.
+    // Hy-MT3 operates without a default system prompt.
+    // Place the static instruction prefix FIRST so oMLX's RAM/SSD tiered KV prefix cache
+    // hits across every consecutive subtitle cue instead of invalidating at token #1!
     const useZhPrompt = input.targetLang === 'zh' || input.sourceLang === 'zh' || input.sourceLang === 'mixed';
-    const parts: string[] = [];
+    const parts: string[] = [
+      useZhPrompt
+        ? `将以下视频字幕文本翻译为自然流畅的${targetZh}，注意只需要输出翻译后的结果，不要额外解释。`
+        : `Translate the following video subtitle text into natural ${targetEn}. Note that you should only output the translated result without any additional explanation.`
+    ];
 
     if (matchedGlossary.length > 0) {
       if (useZhPrompt) {
@@ -124,15 +130,7 @@ export function buildPromptPayload(input: PromptBuildInput): BuiltPromptPayload 
       }
     }
 
-    if (useZhPrompt) {
-      parts.push(
-        `将以下视频字幕文本翻译为自然流畅的${targetZh}，注意只需要输出翻译后的结果，不要额外解释：\n\n${input.sourceText}`
-      );
-    } else {
-      parts.push(
-        `Translate the following video subtitle text into natural ${targetEn}. Note that you should only output the translated result without any additional explanation:\n\n${input.sourceText}`
-      );
-    }
+    parts.push(useZhPrompt ? `待翻译字幕：\n${input.sourceText}` : `Subtitle:\n${input.sourceText}`);
 
     return {
       messages: [{ role: 'user', content: parts.join('\n\n') }],

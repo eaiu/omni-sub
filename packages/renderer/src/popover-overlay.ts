@@ -101,6 +101,7 @@ export class PopoverSubtitleOverlay {
   private draftDotEl: HTMLSpanElement | null = null;
 
   private targetVideo: HTMLVideoElement | null = null;
+  private viewportMode = false;
   private nativeFallbackTrack: TextTrack | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private currentCue: SubtitleCue | null = null;
@@ -119,14 +120,53 @@ export class PopoverSubtitleOverlay {
   }
 
   mount(video: HTMLVideoElement): void {
-    if (this.targetVideo === video && this.host?.isConnected) {
+    if (this.targetVideo === video && !this.viewportMode && this.host?.isConnected) {
       this.reposition();
       return;
     }
 
     this.unmount();
     this.targetVideo = video;
+    this.viewportMode = false;
+    this.createHostDom();
 
+    this.resizeObserver = new ResizeObserver(() => this.reposition());
+    this.resizeObserver.observe(video);
+    window.addEventListener('scroll', this.onWindowLayout, { passive: true });
+    window.addEventListener('resize', this.onWindowLayout, { passive: true });
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
+
+    this.reposition();
+    if (this.currentCue) {
+      this.renderCue(this.currentCue);
+    }
+  }
+
+  /**
+   * Mounts the subtitle overlay centered over the browser viewport when a page has audio
+   * (or canvas/WebRTC playback) without an accessible `<video>` element.
+   */
+  mountViewport(): void {
+    if (this.viewportMode && this.host?.isConnected) {
+      this.reposition();
+      return;
+    }
+
+    this.unmount();
+    this.targetVideo = null;
+    this.viewportMode = true;
+    this.createHostDom();
+
+    window.addEventListener('resize', this.onWindowLayout, { passive: true });
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
+
+    this.reposition();
+    if (this.currentCue) {
+      this.renderCue(this.currentCue);
+    }
+  }
+
+  private createHostDom(): void {
     const host = document.createElement('div');
     host.setAttribute('data-omni-sub-host', 'true');
     if ('popover' in HTMLElement.prototype) {
@@ -167,17 +207,6 @@ export class PopoverSubtitleOverlay {
     this.attachToOptimalParent();
     this.applyStyles();
     this.bindInteractions();
-
-    this.resizeObserver = new ResizeObserver(() => this.reposition());
-    this.resizeObserver.observe(video);
-    window.addEventListener('scroll', this.onWindowLayout, { passive: true });
-    window.addEventListener('resize', this.onWindowLayout, { passive: true });
-    document.addEventListener('fullscreenchange', this.onFullscreenChange);
-
-    this.reposition();
-    if (this.currentCue) {
-      this.renderCue(this.currentCue);
-    }
   }
 
   unmount(): void {
@@ -199,6 +228,7 @@ export class PopoverSubtitleOverlay {
     this.secondaryLineEl = null;
     this.draftDotEl = null;
     this.targetVideo = null;
+    this.viewportMode = false;
   }
 
   updateSettings(displayMode: DisplayMode, styleConfig: OverlayStyleConfig): void {
@@ -341,8 +371,13 @@ export class PopoverSubtitleOverlay {
   }
 
   private reposition(): void {
-    if (!this.host || !this.targetVideo) return;
-    const rect = this.targetVideo.getBoundingClientRect();
+    if (!this.host) return;
+    if (!this.targetVideo && !this.viewportMode) return;
+
+    const rect = this.targetVideo
+      ? this.targetVideo.getBoundingClientRect()
+      : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+
     if (rect.width < 40 || rect.height < 40) {
       this.host.style.display = 'none';
       return;
@@ -378,7 +413,7 @@ export class PopoverSubtitleOverlay {
     });
 
     this.boxEl.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0 || !this.targetVideo) return;
+      if (ev.button !== 0 || (!this.targetVideo && !this.viewportMode)) return;
       this.isDragging = true;
       this.dragStartY = ev.clientY;
       this.dragStartPercent = this.styleConfig.positionYPercent;
@@ -386,10 +421,12 @@ export class PopoverSubtitleOverlay {
     });
 
     this.boxEl.addEventListener('pointermove', (ev) => {
-      if (!this.isDragging || !this.targetVideo) return;
-      const rect = this.targetVideo.getBoundingClientRect();
-      if (rect.height <= 0) return;
-      const deltaPercent = ((ev.clientY - this.dragStartY) / rect.height) * 100;
+      if (!this.isDragging || (!this.targetVideo && !this.viewportMode)) return;
+      const height = this.targetVideo
+        ? this.targetVideo.getBoundingClientRect().height
+        : window.innerHeight;
+      if (height <= 0) return;
+      const deltaPercent = ((ev.clientY - this.dragStartY) / height) * 100;
       this.styleConfig.positionYPercent = Math.min(
         96,
         Math.max(12, Math.round(this.dragStartPercent + deltaPercent))

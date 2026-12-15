@@ -65,6 +65,11 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
     let uncommittedText = '';
     let trailingSilenceMs = 0;
     let stallCommitTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempts = 0;
+    let isReconnecting = false;
+    const MAX_RECONNECT_ATTEMPTS = 5;
+    const RECONNECT_DELAYS_MS = [500, 1000, 2000, 3000, 4000];
 
     const pendingFrames: ArrayBuffer[] = [];
     const MAX_PENDING_FRAMES = 40;
@@ -81,6 +86,13 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
       if (stallCommitTimer) {
         clearTimeout(stallCommitTimer);
         stallCommitTimer = null;
+      }
+    };
+
+    const clearReconnectTimer = (): void => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
     };
 
@@ -137,6 +149,41 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
       }
     };
 
+    const scheduleReconnect = (): void => {
+      if (stopped || isReconnecting) return;
+      if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        callbacks.onError(
+          new Error(`oMLX Realtime WebSocket 连续重连 ${MAX_RECONNECT_ATTEMPTS} 次失败，请检查服务状态`),
+          true
+        );
+        return;
+      }
+      isReconnecting = true;
+      reconnectAttempts += 1;
+      const delayMs = RECONNECT_DELAYS_MS[Math.min(reconnectAttempts - 1, RECONNECT_DELAYS_MS.length - 1)]!;
+      callbacks.onError(
+        new Error(`oMLX Realtime WebSocket 断开，正在自动重连 (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`),
+        false
+      );
+
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (stopped) return;
+        connect()
+          .then(() => {
+            isReconnecting = false;
+            reconnectAttempts = 0;
+          })
+          .catch(() => {
+            isReconnecting = false;
+            if (!stopped) {
+              scheduleReconnect();
+            }
+          });
+      }, delayMs);
+    };
+
     const connect = (): Promise<void> =>
       new Promise((resolve, reject) => {
         let settled = false;
@@ -177,6 +224,7 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
 
           if (msg.type === 'ready') {
             isReady = true;
+            reconnectAttempts = 0;
             clearTimeout(handshakeTimer);
             while (pendingFrames.length > 0 && socket.readyState === WebSocket.OPEN) {
               socket.send(pendingFrames.shift()!);
@@ -284,8 +332,11 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
             clearTimeout(handshakeTimer);
             settled = true;
             reject(new Error(`oMLX Realtime STT 连接在就绪前关闭 (${wsUrl})`));
-          } else if (!stopped) {
-            callbacks.onError(new Error('oMLX Realtime WebSocket 已断开'), true);
+          } else if (!stopped && ws === socket) {
+            // Preserve any partial utterance before reconnecting on a fresh server session
+            commitUncommittedTail();
+            lastCumulativeRaw = '';
+            scheduleReconnect();
           }
         };
       });
@@ -335,17 +386,21 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
       async stop(): Promise<void> {
         stopped = true;
         clearStallTimer();
+        clearReconnectTimer();
         pendingFrames.length = 0;
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        const currentWs = ws;
+        ws = null;
+        if (currentWs && currentWs.readyState === WebSocket.OPEN) {
           try {
-            ws.send(JSON.stringify({ type: 'stop' }));
+            currentWs.send(JSON.stringify({ type: 'stop' }));
           } catch {
             // ignore send failure on shutdown
           }
           await new Promise((r) => setTimeout(r, 120));
-          ws.close();
+          currentWs.close();
+        } else if (currentWs && currentWs.readyState === WebSocket.CONNECTING) {
+          currentWs.close();
         }
-        ws = null;
       }
     };
   }

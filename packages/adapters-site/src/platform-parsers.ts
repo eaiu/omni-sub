@@ -1,6 +1,7 @@
 import type { BilingualPolicy, CaptionTrackInfo, LangCode } from '@omni-sub/protocol';
 import type { ParsedCueSeed } from './types.js';
 import {
+  coalesceFragmentedCues,
   parseBilibiliSubtitleJson,
   parseVttOrSrt,
   parseYouTubeJson3
@@ -59,7 +60,7 @@ export function parseYouTubeXml(xmlText: string, sourceLang: LangCode = 'auto'):
       sourceType: 'L1_API'
     });
   }
-  if (cues.length > 0) return cues;
+  if (cues.length > 0) return coalesceFragmentedCues(cues);
 
   // Format B: <text start="1.2" dur="2.3">Hello world</text> (supports any attribute order)
   const textRegex = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
@@ -85,7 +86,7 @@ export function parseYouTubeXml(xmlText: string, sourceLang: LangCode = 'auto'):
     });
   }
 
-  return cues;
+  return coalesceFragmentedCues(cues);
 }
 
 /**
@@ -227,6 +228,35 @@ export function parseHlsSubtitlePlaylist(m3u8Text: string, playlistUrl: string):
 }
 
 /**
+ * Extracts `#EXT-X-MEDIA:TYPE=SUBTITLES` media playlist URLs from an HLS master manifest.
+ */
+export function parseHlsMasterSubtitlePlaylists(
+  m3u8Text: string,
+  masterUrl: string
+): Array<{ url: string; language: string; name: string }> {
+  const results: Array<{ url: string; language: string; name: string }> = [];
+  const lines = m3u8Text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.startsWith('#EXT-X-MEDIA:') || !/TYPE=SUBTITLES/i.test(line)) continue;
+    const uriMatch = /\bURI="([^"]+)"/i.exec(line);
+    if (!uriMatch?.[1]) continue;
+    const langMatch = /\bLANGUAGE="([^"]+)"/i.exec(line);
+    const nameMatch = /\bNAME="([^"]+)"/i.exec(line);
+    try {
+      results.push({
+        url: new URL(uriMatch[1], masterUrl).toString(),
+        language: langMatch?.[1] ?? 'auto',
+        name: nameMatch?.[1] ?? langMatch?.[1] ?? 'HLS Subtitles'
+      });
+    } catch {
+      // skip malformed URI
+    }
+  }
+  return results;
+}
+
+/**
  * Unified subtitle payload parser supporting YouTube JSON3/XML, Bilibili JSON, and WebVTT/SRT.
  */
 export function parseSubtitlePayload(params: {
@@ -309,7 +339,8 @@ export function pickBestTrack(
 }
 
 const SUBTITLE_URL_REGEX = /\.(?:vtt|webvtt|srt)(?:$|[?#])/i;
-const SUBTITLE_M3U8_HINT_REGEX = /(?:sub|caption|cc|text|vtt)[^/]*\.m3u8(?:$|[?#])/i;
+const SUBTITLE_M3U8_HINT_REGEX =
+  /(?:^|[/_.-])(?:sub(?:title)?s?|captions?|webvtt|vtt|cc)(?:[/_.-][^?#]*\.m3u8|\.m3u8)(?:$|[?#])/i;
 
 /**
  * Decides whether a read-only `chrome.webRequest.onCompleted` URL/Content-Type looks like

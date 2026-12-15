@@ -22,6 +22,8 @@ const displayModeGroup = document.getElementById('displayModeGroup') as HTMLDivE
 const policySelect = document.getElementById('policySelect') as HTMLSelectElement;
 const asrModelPill = document.getElementById('asrModelPill') as HTMLElement;
 const mtModelPill = document.getElementById('mtModelPill') as HTMLElement;
+const cacheStatsRow = document.getElementById('cacheStatsRow') as HTMLElement;
+const cacheStatsPill = document.getElementById('cacheStatsPill') as HTMLElement;
 const openSidePanelBtn = document.getElementById('openSidePanelBtn') as HTMLButtonElement;
 const openOptionsBtn = document.getElementById('openOptionsBtn') as HTMLButtonElement;
 
@@ -118,6 +120,14 @@ function renderStatus(status: UiStatusResponse): void {
   policySelect.value = status.settings.bilingualPolicy;
   asrModelPill.textContent = `${status.settings.asr.model} (${status.settings.asr.engine})`;
   mtModelPill.textContent = status.settings.qualityMt.model;
+
+  if (status.cacheStats && (status.cacheStats.hitCount > 0 || status.cacheStats.persistentEntries > 0)) {
+    cacheStatsRow.classList.remove('hidden');
+    const pct = Math.round(status.cacheStats.hitRate * 100);
+    cacheStatsPill.textContent = `命中 ${pct}% (${status.cacheStats.hitCount}次 · ${status.cacheStats.persistentEntries}条)`;
+  } else {
+    cacheStatsRow.classList.add('hidden');
+  }
 
   const buttons = displayModeGroup.querySelectorAll<HTMLButtonElement>('.seg-btn');
   buttons.forEach((btn) => {

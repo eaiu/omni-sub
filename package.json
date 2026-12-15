@@ -1,6 +1,6 @@
 {
   "name": "omni-sub",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Universal Chromium Manifest V3 bilingual (EN↔ZH) video subtitle extension powered by local oMLX.",
   "license": "MIT",
   "private": true,

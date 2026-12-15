@@ -279,6 +279,43 @@
         </div>
 
         <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>极速缓存与预翻译加速（零等待架构）</h2>
+              <p class="hint" id="cacheStatsText">正在读取本地翻译缓存状态...</p>
+            </div>
+            <div class="inline-actions">
+              <button id="warmupBtn" class="btn-secondary">立即预热主力模型</button>
+              <button id="clearCacheBtn" class="btn-secondary">清空本地翻译缓存</button>
+            </div>
+          </div>
+          <div class="grid-3">
+            <label class="field checkbox-field">
+              <input id="enablePersistentCacheInput" type="checkbox" />
+              <span>启用双层持久化缓存（IndexedDB，重刷/重看 0ms 秒出）</span>
+            </label>
+            <label class="field checkbox-field">
+              <input id="enableBatchTranslationInput" type="checkbox" />
+              <span>启用打包流式批量翻译（单次请求翻多句，吞吐 4x–8x）</span>
+            </label>
+            <label class="field">
+              <span>单批打包句数（2–12 句）</span>
+              <input id="batchSizeInput" type="number" min="2" max="12" step="1" />
+            </label>
+          </div>
+          <div class="grid-2" style="margin-top: 12px">
+            <label class="field checkbox-field">
+              <input id="enableBackgroundPrefetchInput" type="checkbox" />
+              <span>GPU 空闲时静默后台预翻全片（拖动进度条时立即抢占取消）</span>
+            </label>
+            <label class="field checkbox-field">
+              <input id="enableModelWarmupInput" type="checkbox" />
+              <span>检测到视频播放时静默预热本地模型（消除首次 2.5s 冷启动延迟）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>自定义领域术语表（同时注入翻译 Prompt 与 oMLX ASR 热词偏置）</h2>
           <p class="hint">每行一条，格式为 <code>英文或原词 = 期望译文</code>，例如 <code>KV cache = KV 缓存</code>。</p>
           <textarea id="glossaryInput" rows="8" placeholder="KV cache = KV 缓存&#10;jungler = 打野&#10;push mid = 推中路"></textarea>

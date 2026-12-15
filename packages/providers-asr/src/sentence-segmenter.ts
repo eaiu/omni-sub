@@ -221,3 +221,58 @@ function findSoftSplitIndex(text: string, maxLen: number, cjk: boolean): number 
 
   return searchEnd;
 }
+
+function normalizeToken(token: string): string {
+  return token.toLowerCase().replace(/^[^a-z0-9\u3400-\u9fff]+|[^a-z0-9\u3400-\u9fff]+$/gi, '');
+}
+
+/**
+ * Removes repeated boundary words/characters caused by acoustic overlap between
+ * consecutive hard-cut VAD audio chunks.
+ * Example: prev="we need to rotate top left.", next="rotate top left right now" -> "right now".
+ */
+export function deduplicateBoundaryOverlap(prevRaw: string, nextRaw: string): string {
+  const prev = cleanAsrText(prevRaw);
+  const next = cleanAsrText(nextRaw);
+  if (!prev || !next) return next;
+
+  // CJK character-level suffix/prefix overlap (2..10 chars)
+  if (isCjkDominant(prev) && isCjkDominant(next)) {
+    const prevCompact = prev.replace(/[，。！？、；：\s,.!?;:]+$/g, '');
+    const maxOverlap = Math.min(10, prevCompact.length, next.length);
+    for (let len = maxOverlap; len >= 2; len--) {
+      const suffix = prevCompact.slice(prevCompact.length - len);
+      if (next.startsWith(suffix)) {
+        return next.slice(len).replace(/^[，。！？、；：\s]+/, '').trim();
+      }
+    }
+    return next;
+  }
+
+  // Word-level suffix/prefix overlap (1..6 words)
+  const prevWords = prev.split(/\s+/).filter(Boolean);
+  const nextWords = next.split(/\s+/).filter(Boolean);
+  const maxWords = Math.min(6, prevWords.length, nextWords.length);
+
+  for (let overlap = maxWords; overlap >= 1; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      const a = normalizeToken(prevWords[prevWords.length - overlap + i]!);
+      const b = normalizeToken(nextWords[i]!);
+      if (!a || a !== b) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      // Avoid stripping a lone tiny stopword ("a", "I", "to") unless 2+ words overlap
+      if (overlap === 1) {
+        const single = normalizeToken(nextWords[0]!);
+        if (single.length <= 2) continue;
+      }
+      return nextWords.slice(overlap).join(' ').trim();
+    }
+  }
+
+  return next;
+}

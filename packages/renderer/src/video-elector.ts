@@ -69,6 +69,7 @@ export class FrameVideoTracker {
   private intersectionObserver: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private earlyScanTimers: Array<ReturnType<typeof setTimeout>> = [];
 
   constructor(
     private readonly onBestVideoChange: (snapshot: LocalVideoSnapshot | null) => void
@@ -100,6 +101,17 @@ export class FrameVideoTracker {
 
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
     this.scan();
+
+    // Catch Shadow DOM / late-mounted SPA players (Kick / Bilibili / embedded cards)
+    for (const delay of [800, 2200, 4500]) {
+      this.earlyScanTimers.push(
+        setTimeout(() => {
+          if (this.tracked.size === 0) {
+            this.scan();
+          }
+        }, delay)
+      );
+    }
   }
 
   stop(): void {
@@ -108,6 +120,8 @@ export class FrameVideoTracker {
     this.intersectionObserver?.disconnect();
     this.resizeObserver?.disconnect();
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    for (const t of this.earlyScanTimers) clearTimeout(t);
+    this.earlyScanTimers = [];
     for (const cleanup of this.cleanups.values()) cleanup();
     this.cleanups.clear();
     this.tracked.clear();
@@ -170,7 +184,16 @@ export class FrameVideoTracker {
     this.resizeObserver?.observe(video);
 
     const onEvent = (): void => this.scheduleEvaluate();
-    const events = ['play', 'pause', 'volumechange', 'loadedmetadata', 'playing', 'emptied'];
+    const events = [
+      'play',
+      'pause',
+      'volumechange',
+      'loadedmetadata',
+      'loadeddata',
+      'canplay',
+      'playing',
+      'emptied'
+    ];
     for (const ev of events) {
       video.addEventListener(ev, onEvent);
     }

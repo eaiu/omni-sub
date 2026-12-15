@@ -91,6 +91,9 @@ async function startCapture(
   }
 
   const audioCtx = new AudioContext({ latencyHint: 'interactive' });
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
   const sourceNode = audioCtx.createMediaStreamSource(stream);
 
   // Route captured audio back to speakers so user hears video normally (tabCapture mutes tab by default)
@@ -99,8 +102,8 @@ async function startCapture(
   sourceNode.connect(gainNode);
   gainNode.connect(audioCtx.destination);
 
-  const provider =
-    registry.get(settings.asr.engine) ?? registry.get('omlx-realtime-ws')!;
+  let provider =
+    registry.get(settings.asr.engine) ?? registry.get('omlx-chunked-http')!;
 
   const mergedHotwords = Array.from(
     new Set([...(settings.asr.hotwords ?? []), ...Object.keys(settings.glossary ?? {})])
@@ -109,61 +112,97 @@ async function startCapture(
   const startedAt = Date.now();
   let lastLevelEmit = 0;
 
-  const asrSession = await provider.startSession(
-    {
-      baseUrl: settings.endpoint.baseUrl,
-      apiKey: settings.endpoint.apiKey,
-      model: settings.asr.model,
-      languageHint: settings.asr.languageHint,
-      sampleRate: 16000,
-      hotwords: mergedHotwords,
-      vadRmsThreshold: settings.asr.vadRmsThreshold,
-      vadSilenceMs: settings.asr.vadSilenceMs,
-      maxChunkMs: settings.asr.maxChunkMs,
-      audioTrack
+  const sessionConfig = {
+    baseUrl: settings.endpoint.baseUrl,
+    apiKey: settings.endpoint.apiKey,
+    model: settings.asr.model,
+    languageHint: settings.asr.languageHint,
+    sampleRate: 16000 as const,
+    hotwords: mergedHotwords,
+    vadRmsThreshold: settings.asr.vadRmsThreshold,
+    vadSilenceMs: settings.asr.vadSilenceMs,
+    maxChunkMs: settings.asr.maxChunkMs,
+    audioTrack
+  };
+
+  const sessionCallbacks = {
+    onPartial: (cueId: string, text: string, lang: OmniSubSettings['asr']['languageHint'], timestampMs: number) => {
+      emitToBg({
+        type: 'OFFSCREEN_ASR_PARTIAL',
+        tabId,
+        cueId,
+        text,
+        lang,
+        timestampMs
+      });
     },
-    {
-      onPartial: (cueId, text, lang, timestampMs) => {
-        emitToBg({
-          type: 'OFFSCREEN_ASR_PARTIAL',
-          tabId,
-          cueId,
-          text,
-          lang,
-          timestampMs
-        });
-      },
-      onFinal: (cueId, text, lang, startMs, endMs) => {
-        emitToBg({
-          type: 'OFFSCREEN_ASR_FINAL',
-          tabId,
-          cueId,
-          text,
-          lang,
-          startMs,
-          endMs
-        });
-      },
-      onError: (err, fatal) => {
+    onFinal: (
+      cueId: string,
+      text: string,
+      lang: OmniSubSettings['asr']['languageHint'],
+      startMs: number,
+      endMs: number
+    ) => {
+      emitToBg({
+        type: 'OFFSCREEN_ASR_FINAL',
+        tabId,
+        cueId,
+        text,
+        lang,
+        startMs,
+        endMs
+      });
+    },
+    onError: (err: Error, fatal: boolean) => {
+      emitToBg({
+        type: 'OFFSCREEN_ASR_ERROR',
+        tabId,
+        error: err.message,
+        fatal
+      });
+      if (fatal) {
+        void stopActiveCapture(err.message);
+      }
+    },
+    onAudioLevel: (rms: number, isSpeech: boolean) => {
+      const now = Date.now();
+      if (now - lastLevelEmit >= 250) {
+        lastLevelEmit = now;
+        emitToBg({ type: 'OFFSCREEN_AUDIO_LEVEL', tabId, rms, isSpeech });
+      }
+    }
+  };
+
+  let asrSession: AsrSession;
+  try {
+    asrSession = await provider.startSession(sessionConfig, sessionCallbacks);
+  } catch (primaryErr) {
+    // Self-healing failover: if Realtime WS handshake fails, transparently fall back to HTTP chunked STT
+    if (provider.id === 'omlx-realtime-ws') {
+      const httpFallback = registry.get('omlx-chunked-http');
+      if (httpFallback) {
+        provider = httpFallback;
         emitToBg({
           type: 'OFFSCREEN_ASR_ERROR',
           tabId,
-          error: err.message,
-          fatal
+          error: 'Realtime WS 握手失败，已自动降级为智能分片 HTTP 引擎',
+          fatal: false
         });
-        if (fatal) {
-          void stopActiveCapture(err.message);
-        }
-      },
-      onAudioLevel: (rms, isSpeech) => {
-        const now = Date.now();
-        if (now - lastLevelEmit >= 250) {
-          lastLevelEmit = now;
-          emitToBg({ type: 'OFFSCREEN_AUDIO_LEVEL', tabId, rms, isSpeech });
-        }
+        asrSession = await provider.startSession(sessionConfig, sessionCallbacks);
+      } else {
+        throw primaryErr;
       }
+    } else {
+      // Clean up acquired stream & AudioContext before rethrowing so tab isn't stuck muted
+      try {
+        await audioCtx.close();
+      } catch {
+        // ignore
+      }
+      for (const t of stream.getTracks()) t.stop();
+      throw primaryErr;
     }
-  );
+  }
 
   let workletNode: AudioWorkletNode | null = null;
   if (provider.id !== 'chrome-local-speech') {
@@ -232,6 +271,14 @@ chrome.runtime.onMessage.addListener((msg: BgToOffscreenMessage, _sender, sendRe
   if (msg.type === 'OFFSCREEN_SET_MUTE_PAGE') {
     if (active) {
       active.gainNode.gain.value = msg.muted ? 0 : 1;
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'OFFSCREEN_UPDATE_SETTINGS') {
+    if (active && active.audioCtx.state === 'suspended') {
+      void active.audioCtx.resume().catch(() => {});
     }
     sendResponse({ ok: true });
     return false;

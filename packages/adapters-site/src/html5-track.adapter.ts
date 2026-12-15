@@ -1,5 +1,6 @@
 import type { CaptionTrackInfo, LangCode } from '@omni-sub/protocol';
 import type { ISubtitleSourceAdapter, ParsedCueSeed } from './types.js';
+import { coalesceFragmentedCues } from './vtt-parser.js';
 
 function mapTrackLang(raw?: string): LangCode {
   if (!raw) return 'auto';
@@ -9,9 +10,18 @@ function mapTrackLang(raw?: string): LangCode {
   return 'auto';
 }
 
+function cleanVttCueText(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{\\[^}]+\}/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * L2 generic HTML5 <video> textTracks / <track> observer.
  * Works across course platforms, embedded players, and native HTML5 video cards without site-specific hacks.
+ * Supports BOTH full upfront cue extraction (for zero-wait lookahead pre-translation) and live cuechange fallback.
  */
 export class Html5TrackAdapter implements ISubtitleSourceAdapter {
   readonly id = 'html5-track';
@@ -38,6 +48,117 @@ export class Html5TrackAdapter implements ISubtitleSourceAdapter {
     return tracks;
   }
 
+  /**
+   * Extracts all already-loaded cues from a single HTML5 TextTrack so the background
+   * LookaheadPretranslator can batch-translate and cache the entire track ahead of playback.
+   */
+  extractTrackCues(track: TextTrack, trackIndex: number): ParsedCueSeed[] {
+    const cueList = track.cues;
+    if (!cueList || cueList.length === 0) return [];
+    const lang = mapTrackLang(track.language);
+    const trackKey = track.id || `track-${trackIndex}`;
+    const raw: ParsedCueSeed[] = [];
+
+    for (let i = 0; i < cueList.length; i++) {
+      const c = cueList[i] as VTTCue | undefined;
+      if (!c?.text) continue;
+      const text = cleanVttCueText(c.text);
+      if (!text) continue;
+      const startMs = Math.max(0, Math.round(c.startTime * 1000));
+      const endMs = Math.max(startMs + 450, Math.round(c.endTime * 1000));
+      raw.push({
+        id: `l2-${trackKey}-${i}-${startMs}`,
+        startMs,
+        endMs,
+        sourceText: text,
+        sourceLang: lang,
+        sourceType: 'L2_TRACK'
+      });
+    }
+
+    return coalesceFragmentedCues(raw, { mergeFragments: false });
+  }
+
+  /**
+   * Extracts full loaded cue timelines from all subtitle/caption tracks on a `<video>`.
+   * Switches `disabled` tracks to `hidden` so the browser loads their VTT cues without showing native text.
+   */
+  extractLoadedTracks(
+    video: HTMLVideoElement
+  ): Array<{ track: CaptionTrackInfo; cues: ParsedCueSeed[] }> {
+    const result: Array<{ track: CaptionTrackInfo; cues: ParsedCueSeed[] }> = [];
+    const list = video.textTracks;
+    for (let i = 0; i < list.length; i++) {
+      const track = list[i];
+      if (!track) continue;
+      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+      if (track.mode === 'disabled') {
+        track.mode = 'hidden';
+      }
+      const cues = this.extractTrackCues(track, i);
+      if (cues.length === 0) continue;
+      result.push({
+        track: {
+          id: track.id || `track-${i}`,
+          label: track.label || track.language || `Track ${i + 1}`,
+          language: track.language || 'auto',
+          sourceType: 'L2_TRACK'
+        },
+        cues
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Observes `<video>` tracks (including asynchronously fetched `<track>` VTT files and
+   * HLS/DASH `addtrack` updates) and emits full cue timelines whenever new cues populate.
+   */
+  observeFullTracks(
+    video: HTMLVideoElement,
+    onFullTrack: (track: CaptionTrackInfo, cues: ParsedCueSeed[]) => void
+  ): () => void {
+    const cleanups: Array<() => void> = [];
+    const emittedCounts = new Map<string, number>();
+
+    const scan = (): void => {
+      const loaded = this.extractLoadedTracks(video);
+      for (const item of loaded) {
+        const prevCount = emittedCounts.get(item.track.id) ?? 0;
+        if (item.cues.length > prevCount) {
+          emittedCounts.set(item.track.id, item.cues.length);
+          onFullTrack(item.track, item.cues);
+        }
+      }
+    };
+
+    const trackEls = video.querySelectorAll('track');
+    for (const el of Array.from(trackEls)) {
+      const onLoad = (): void => scan();
+      el.addEventListener('load', onLoad);
+      cleanups.push(() => el.removeEventListener('load', onLoad));
+    }
+
+    const onAddTrack = (): void => {
+      scan();
+      const t = window.setTimeout(scan, 600);
+      cleanups.push(() => window.clearTimeout(t));
+    };
+    video.textTracks.addEventListener('addtrack', onAddTrack);
+    cleanups.push(() => video.textTracks.removeEventListener('addtrack', onAddTrack));
+
+    scan();
+    // Re-check after switching disabled -> hidden triggers async VTT download
+    const t1 = window.setTimeout(scan, 600);
+    const t2 = window.setTimeout(scan, 2000);
+    cleanups.push(() => window.clearTimeout(t1));
+    cleanups.push(() => window.clearTimeout(t2));
+
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }
+
   subscribe(video: HTMLVideoElement, onCue: (cue: ParsedCueSeed) => void): () => void {
     const cleanups: Array<() => void> = [];
     let seq = 0;
@@ -58,7 +179,7 @@ export class Html5TrackAdapter implements ISubtitleSourceAdapter {
         for (let j = 0; j < active.length; j++) {
           const c = active[j] as VTTCue | undefined;
           if (!c?.text) continue;
-          const clean = c.text.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+          const clean = cleanVttCueText(c.text);
           if (clean) lines.push(clean);
           startMs = Math.round(c.startTime * 1000);
           endMs = Math.round(c.endTime * 1000);

@@ -153,11 +153,51 @@ https://cdn.example.com/subs/seg_002.webvtt`;
 
     expect(isSniffableSubtitleRequest('https://cdn.example.com/captions/en.vtt?sig=1')).toBe('vtt');
     expect(isSniffableSubtitleRequest('https://cdn.example.com/stream/subtitle_en.m3u8')).toBe('m3u8');
+    expect(isSniffableSubtitleRequest('https://cdn.example.com/subtitles/en/index.m3u8')).toBe('m3u8');
     expect(isSniffableSubtitleRequest('https://cdn.example.com/api/cap', 'text/vtt; charset=utf-8')).toBe('vtt');
-    // Rejects localhost/oMLX, video playlists, and L1 YouTube/Bilibili endpoints
+    // Rejects localhost/oMLX, video playlists, non-subtitle words containing "cc", and L1 endpoints
     expect(isSniffableSubtitleRequest('http://127.0.0.1:8000/v1/models')).toBeNull();
     expect(isSniffableSubtitleRequest('https://cdn.example.com/video/1080p.m3u8')).toBeNull();
+    expect(isSniffableSubtitleRequest('https://cdn.example.com/account/video.m3u8')).toBeNull();
     expect(isSniffableSubtitleRequest('https://www.youtube.com/api/timedtext?v=abc&fmt=vtt')).toBeNull();
     expect(isSniffableSubtitleRequest('https://aisubtitle.hdslb.com/bfs/subtitle/123.json')).toBeNull();
+  });
+
+  it('coalesces overlapping YouTube ASR micro-fragments and deduplicates rolling prefixes', () => {
+    const noisyJson3 = {
+      events: [
+        { tStartMs: 1000, dDurationMs: 4500, segs: [{ utf8: 'so' }] },
+        { tStartMs: 1300, dDurationMs: 4500, segs: [{ utf8: 'so today' }] },
+        { tStartMs: 1700, dDurationMs: 4500, segs: [{ utf8: 'we are building' }] },
+        { tStartMs: 2200, dDurationMs: 4500, segs: [{ utf8: 'a zero latency' }] },
+        { tStartMs: 2700, dDurationMs: 4500, segs: [{ utf8: 'subtitle engine.' }] },
+        { tStartMs: 4000, dDurationMs: 4200, segs: [{ utf8: 'It runs' }] },
+        { tStartMs: 4400, dDurationMs: 4200, segs: [{ utf8: 'completely locally.' }] }
+      ]
+    };
+
+    const cues = parseYouTubeJson3(noisyJson3, 'en');
+    expect(cues).toHaveLength(2);
+    expect(cues[0]!.sourceText).toBe('so today we are building a zero latency subtitle engine.');
+    expect(cues[1]!.sourceText).toBe('It runs completely locally.');
+    // Non-overlapping timeline guaranteed
+    expect(cues[0]!.endMs).toBeLessThanOrEqual(cues[1]!.startMs);
+  });
+
+  it('extracts subtitle media playlists from HLS master manifests', async () => {
+    const { parseHlsMasterSubtitlePlaylists } = await import('../src/index.js');
+    const master = `#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs/en/index.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Chinese",LANGUAGE="zh-Hans",URI="subs/zh/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+video/1080p.m3u8`;
+
+    const tracks = parseHlsMasterSubtitlePlaylists(master, 'https://cdn.example.com/vod/master.m3u8');
+    expect(tracks).toHaveLength(2);
+    expect(tracks[0]).toEqual({
+      url: 'https://cdn.example.com/vod/subs/en/index.m3u8',
+      language: 'en',
+      name: 'English'
+    });
   });
 });

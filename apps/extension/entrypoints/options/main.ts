@@ -56,6 +56,14 @@ const hoverPauseInput = el<HTMLInputElement>('hoverPauseInput');
 const preferNativeTracksInput = el<HTMLInputElement>('preferNativeTracksInput');
 const enableNetworkSnifferInput = el<HTMLInputElement>('enableNetworkSnifferInput');
 const pretranslateLookaheadInput = el<HTMLInputElement>('pretranslateLookaheadInput');
+const enablePersistentCacheInput = el<HTMLInputElement>('enablePersistentCacheInput');
+const enableBatchTranslationInput = el<HTMLInputElement>('enableBatchTranslationInput');
+const batchSizeInput = el<HTMLInputElement>('batchSizeInput');
+const enableBackgroundPrefetchInput = el<HTMLInputElement>('enableBackgroundPrefetchInput');
+const enableModelWarmupInput = el<HTMLInputElement>('enableModelWarmupInput');
+const cacheStatsText = el<HTMLParagraphElement>('cacheStatsText');
+const warmupBtn = el<HTMLButtonElement>('warmupBtn');
+const clearCacheBtn = el<HTMLButtonElement>('clearCacheBtn');
 const glossaryInput = el<HTMLTextAreaElement>('glossaryInput');
 
 // Benchmark Lab DOM
@@ -159,6 +167,11 @@ function populateForm(s: OmniSubSettings): void {
   preferNativeTracksInput.checked = s.preferNativeTracks;
   enableNetworkSnifferInput.checked = s.enableNetworkSniffer;
   pretranslateLookaheadInput.value = String(s.pretranslateLookaheadSec);
+  enablePersistentCacheInput.checked = s.enablePersistentCache;
+  enableBatchTranslationInput.checked = s.enableBatchTranslation;
+  batchSizeInput.value = String(s.batchSize);
+  enableBackgroundPrefetchInput.checked = s.enableBackgroundPrefetch;
+  enableModelWarmupInput.checked = s.enableModelWarmup;
   glossaryInput.value = serializeGlossary(s.glossary);
 }
 
@@ -188,7 +201,7 @@ function collectPatch(): Partial<OmniSubSettings> {
       model: qualityModelInput.value.trim() || 'Hy-MT3-7B-MLX-6bit',
       promptPreset: promptPresetSelect.value as PromptPresetId,
       customPromptTemplate: customPromptInput.value,
-      temperature: Number(tempInput.value) || 0.3,
+      temperature: Number(tempInput.value) || 0.25,
       contextWindowSize: Number(contextWindowInput.value) || 4,
       domainHint: domainHintSelect.value as DomainHint,
       enableStreaming: true
@@ -204,7 +217,12 @@ function collectPatch(): Partial<OmniSubSettings> {
     },
     preferNativeTracks: preferNativeTracksInput.checked,
     enableNetworkSniffer: enableNetworkSnifferInput.checked,
-    pretranslateLookaheadSec: Math.max(15, Math.min(180, Number(pretranslateLookaheadInput.value) || 45)),
+    pretranslateLookaheadSec: Math.max(15, Math.min(180, Number(pretranslateLookaheadInput.value) || 60)),
+    enablePersistentCache: enablePersistentCacheInput.checked,
+    enableBatchTranslation: enableBatchTranslationInput.checked,
+    batchSize: Math.max(2, Math.min(12, Math.round(Number(batchSizeInput.value) || 6))),
+    enableBackgroundPrefetch: enableBackgroundPrefetchInput.checked,
+    enableModelWarmup: enableModelWarmupInput.checked,
     glossary: parseGlossary(glossaryInput.value)
   };
 }
@@ -511,6 +529,43 @@ runBenchBtn.addEventListener('click', async () => {
   }
 });
 
+async function refreshCacheStats(): Promise<void> {
+  const resp = await rpc({ type: 'GET_CACHE_STATS' });
+  if (resp.ok && 'cacheStats' in resp) {
+    const s = resp.cacheStats;
+    const pct = Math.round(s.hitRate * 100);
+    cacheStatsText.textContent = `本地缓存：${s.persistentEntries} 条译文（内存热区 ${s.memoryEntries} 条 · 累计命中 ${s.hitCount} 次 / 命中率 ${pct}%）`;
+  }
+}
+
+warmupBtn.addEventListener('click', async () => {
+  warmupBtn.disabled = true;
+  warmupBtn.textContent = '正在预热模型...';
+  try {
+    await rpc({ type: 'UPDATE_SETTINGS', patch: collectPatch() });
+    const resp = await rpc({ type: 'WARMUP_MODEL' });
+    warmupBtn.textContent = resp.ok ? '预热完成 ✓' : '预热失败';
+    setTimeout(() => {
+      warmupBtn.textContent = '立即预热主力模型';
+    }, 1800);
+  } finally {
+    warmupBtn.disabled = false;
+  }
+});
+
+clearCacheBtn.addEventListener('click', async () => {
+  clearCacheBtn.disabled = true;
+  try {
+    const resp = await rpc({ type: 'CLEAR_TRANSLATION_CACHE' });
+    if (resp.ok) {
+      await refreshCacheStats();
+      showSavedToast();
+    }
+  } finally {
+    clearCacheBtn.disabled = false;
+  }
+});
+
 // Initial load
 void (async () => {
   const resp = await rpc({ type: 'GET_SETTINGS' });
@@ -518,5 +573,6 @@ void (async () => {
     populateForm(resp.settings);
   }
   renderBenchCandidates();
+  void refreshCacheStats();
   void discoverModels();
 })();

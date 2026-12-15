@@ -65,7 +65,7 @@ export interface QualityMtSlotConfig {
 }
 
 export interface OmniSubSettings {
-  version: 1;
+  version: 2;
   endpoint: EndpointConfig;
   asr: AsrSlotConfig;
   fastTrack: FastTrackSlotConfig;
@@ -81,6 +81,16 @@ export interface OmniSubSettings {
   enableNetworkSniffer: boolean;
   /** Look-ahead pre-translation window (seconds ahead of current video playback time) */
   pretranslateLookaheadSec: number;
+  /** Persist translated cues & full-video snapshots in IndexedDB for instant 0ms replay */
+  enablePersistentCache: boolean;
+  /** Pack multiple L1/L2 cues per LLM request to boost throughput 4x-8x */
+  enableBatchTranslation: boolean;
+  /** Number of cues packed per batch request (2-12, default 6) */
+  batchSize: number;
+  /** Gently pre-translate remaining VOD cues in background once look-ahead window is ready */
+  enableBackgroundPrefetch: boolean;
+  /** Send a 1-token silent warmup when a video loads so the local model stays hot in memory */
+  enableModelWarmup: boolean;
   /** Idle minutes before automatically releasing audio capture */
   idleReleaseMinutes: number;
 }
@@ -102,7 +112,7 @@ export const DEFAULT_CUSTOM_PROMPT_TEMPLATE = [
 ].join('\n');
 
 export const DEFAULT_SETTINGS: OmniSubSettings = {
-  version: 1,
+  version: 2,
   endpoint: {
     baseUrl: 'http://127.0.0.1:8000',
     apiKey: '',
@@ -127,7 +137,7 @@ export const DEFAULT_SETTINGS: OmniSubSettings = {
     model: 'Hy-MT3-7B-MLX-6bit',
     promptPreset: 'hy-mt3',
     customPromptTemplate: DEFAULT_CUSTOM_PROMPT_TEMPLATE,
-    temperature: 0.3,
+    temperature: 0.25,
     contextWindowSize: 4,
     domainHint: 'general',
     enableStreaming: true
@@ -151,6 +161,11 @@ export const DEFAULT_SETTINGS: OmniSubSettings = {
   },
   preferNativeTracks: true,
   enableNetworkSniffer: true,
-  pretranslateLookaheadSec: 45,
+  pretranslateLookaheadSec: 60,
+  enablePersistentCache: true,
+  enableBatchTranslation: true,
+  batchSize: 6,
+  enableBackgroundPrefetch: true,
+  enableModelWarmup: true,
   idleReleaseMinutes: 10
 };

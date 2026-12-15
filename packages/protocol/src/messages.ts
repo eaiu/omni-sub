@@ -1,5 +1,6 @@
 import type {
   ActiveSessionState,
+  CacheStats,
   CaptionTrackInfo,
   LangCode,
   SubtitleCue,
@@ -16,6 +17,17 @@ export type ContentToBgMessage =
   | { type: 'VIDEO_REMOVED'; videoId: string }
   | { type: 'L2_TRACKS_DETECTED'; tracks: CaptionTrackInfo[] }
   | { type: 'L2_CUE_DETECTED'; cue: Omit<SubtitleCue, 'translatedText' | 'targetLang'> }
+  | {
+      type: 'L2_FULL_TRACK_LOADED';
+      track: CaptionTrackInfo;
+      cues: Array<{
+        id: string;
+        startMs: number;
+        endMs?: number;
+        sourceText: string;
+        sourceLang: LangCode;
+      }>;
+    }
   | {
       type: 'L1_TRACKS_DISCOVERED';
       platform: 'youtube' | 'bilibili';
@@ -103,6 +115,9 @@ export type UiRequest =
   | { type: 'UPDATE_SETTINGS'; patch: Partial<OmniSubSettings> }
   | { type: 'FETCH_OMLX_MODELS'; baseUrl?: string; apiKey?: string }
   | { type: 'HEALTH_CHECK'; baseUrl?: string; apiKey?: string }
+  | { type: 'WARMUP_MODEL' }
+  | { type: 'GET_CACHE_STATS' }
+  | { type: 'CLEAR_TRANSLATION_CACHE' }
   | { type: 'RUN_BENCHMARK'; candidates: BenchmarkCandidateSpec[]; suiteFilter?: string[] }
   | { type: 'GET_TRANSCRIPT'; tabId?: number }
   | { type: 'CLEAR_TRANSCRIPT'; tabId?: number }
@@ -127,6 +142,7 @@ export interface UiStatusResponse {
   activeTrackId: string | null;
   pretranslatedCount: number;
   totalTrackCues: number;
+  cacheStats?: CacheStats;
 }
 
 export type UiResponse =
@@ -134,6 +150,7 @@ export type UiResponse =
   | { ok: true; settings: OmniSubSettings }
   | { ok: true; models: DiscoveredModel[] }
   | { ok: true; health: HealthCheckResult }
+  | { ok: true; cacheStats: CacheStats }
   | { ok: true; report: BenchmarkRunReport }
   | { ok: true; cues: SubtitleCue[] }
   | { ok: true }

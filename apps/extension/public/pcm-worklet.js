@@ -2,13 +2,13 @@
  * AudioWorkletProcessor running on the dedicated Web Audio rendering thread.
  * Mixes stereo/multi-channel input to mono, linearly downsamples from native
  * AudioContext sampleRate (typically 48kHz on macOS) to 16,000 Hz, converts to
- * Int16 PCM, and transfers 200ms frames (3200 samples) with zero GC thrashing.
+ * Int16 PCM, and transfers 100ms frames (1600 samples) with zero GC thrashing.
  */
 class Pcm16DownsampleProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.targetRate = 16000;
-    this.frameSamples = 3200; // 200ms @ 16kHz
+    this.frameSamples = 1600; // 100ms @ 16kHz for 2x faster VAD trigger responsiveness
     this.ratio = sampleRate / this.targetRate;
     this.phase = 0;
     this.outBuf = new Int16Array(this.frameSamples);

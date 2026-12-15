@@ -55,6 +55,14 @@ export interface VideoCandidate {
   updatedAt: number;
 }
 
+export interface CacheStats {
+  memoryEntries: number;
+  persistentEntries: number;
+  hitCount: number;
+  missCount: number;
+  hitRate: number;
+}
+
 export interface ActiveSessionState {
   activeTabId: number | null;
   activeFrameId: number | null;
@@ -68,5 +76,6 @@ export interface ActiveSessionState {
   activeTrackLabel?: string;
   pretranslatedCount?: number;
   totalTrackCues?: number;
+  cacheHitRate?: number;
   lastError?: string;
 }

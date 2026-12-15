@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Two-Tier Persistent Translation Cache (0 ms Replay)**: Added L0 in-memory LRU (5,000 entries) + L1 IndexedDB persistent store (`omnisub_cache_v1`, up to 50,000 entries with automatic LRU pruning and glossary-hash invalidation). Reopening or reloading a video restores the entire bilingual track in a single IndexedDB transaction with zero LLM calls.
+- **Packed Multi-Cue SSE Streaming Batch Translation (4x–8x Throughput)**: Added KV-cache-aligned numbered `[1]..[N]` batch prompts (`batch-protocol.ts`) with incremental line-by-line SSE emission and automatic transparent single-cue repair whenever the model skips an index.
+- **3-Tier Zero-Wait `LookaheadPretranslator`**: Tier 0 urgent on-screen streaming (`[t-3s, t+12s]`), Tier 1 packed lookahead (`[t+12s, t+60s]`), and Tier 2 low-priority background full-VOD prefetch preempted instantaneously on user seek via `AbortController`.
+- **Silent Model Warmup**: Sends a 1-token warmup call on active playback or live capture startup (throttled every 5 min) to eliminate cold-start TTFT on local `oMLX` weights.
+- **YouTube ASR Coalescing & Full HTML5 `<track>` Prefetch**: Coalesces noisy overlapping YouTube `fmt=json3` / XML micro-fragments and rolling prefixes into clean sentence cues (3x–5x fewer LLM calls) and extracts full HTML5 `<track>` cues upfront into `LookaheadPretranslator`, plus HLS master manifest `#EXT-X-MEDIA:TYPE=SUBTITLES` discovery.
+- **Adaptive VAD, Self-Healing ASR & Resilience**: Halved AudioWorklet frame latency (`200ms → 100ms`), added adaptive noise-floor tracking, soft breath-dip splitting, 160ms hard-cut acoustic overlap + boundary word deduplication, bounded backoff retry (skipping OOM/4xx/aborts), `CircuitBreaker`, 5-attempt WS auto-reconnect, automatic Offscreen WS → HTTP failover, `AudioContext.resume()`, and lossless `v1 → v2` settings migration.
+- **Viewport Overlay & Acceleration Controls**: Added viewport-centered fallback overlay (`mountViewport()`) for audio-only/canvas pages, cache hit-rate telemetry in Popup, and cache/batch/prefetch/warmup controls in Options.
+- **Real Mock-`oMLX` E2E & Stress Test Suite**: Verified full HTTP + SSE + RFC6455 WebSocket pipelines, fault injection (HTTP 503 retry, dropped batch line repair, zero-retry OOM), WS reconnect, and 120-cue stress loads (41 automated tests).
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed

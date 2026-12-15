@@ -1,16 +1,49 @@
 import type { LangCode } from '@omni-sub/protocol';
 import type { AsrCallbacks, AsrSession, AsrSessionConfig, IAsrProvider } from './types.js';
-import { splitBatchIntoSubtitleSegments } from './sentence-segmenter.js';
+import {
+  deduplicateBoundaryOverlap,
+  splitBatchIntoSubtitleSegments
+} from './sentence-segmenter.js';
 import { encodePcm16ToWav, VadChunker, type VadChunk } from './wav-encoder.js';
+
+function isRetryableAsrError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (/abort/i.test(msg)) return false;
+  if (/memory ceiling|out of memory|insufficient memory|oom/i.test(msg)) return false;
+  const httpMatch = /\bHTTP\s+(\d{3})\b/i.exec(msg);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /**
  * VAD-Chunked HTTP STT provider targeting OpenAI-compatible `POST /v1/audio/transcriptions`
  * (fully supported by oMLX with Qwen3-ASR / Whisper / Parakeet, including `prompt` vocabulary biasing).
  *
  * Features:
- * - Guaranteed hard maxChunkMs segmentation so non-stop rapid speech (e.g. Kick streams) never stalls.
+ * - Adaptive VAD with soft breath-dip splitting and guaranteed hard maxChunkMs segmentation.
+ * - Acoustic overlap + boundary text deduplication so hard cuts never chop or double words.
  * - Up to 2 concurrent pipelined transcription requests with strictly ordered cue emission.
- * - Automatic sentence splitting when a single audio chunk contains multiple spoken sentences.
+ * - Bounded exponential backoff retry on transient HTTP 5xx/network glitches.
  */
 export class OmlxChunkedHttpProvider implements IAsrProvider {
   readonly id = 'omlx-chunked-http' as const;
@@ -29,6 +62,7 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
     let stopped = false;
     let cueSeq = 0;
     let latestVideoTimeMs = 0;
+    let lastCommittedText = '';
     let emitChain = Promise.resolve();
     let activeRequests = 0;
     const MAX_CONCURRENT_REQUESTS = 2;
@@ -45,11 +79,10 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
       return `Vocabulary: ${list.join(', ')}.`;
     };
 
-    const transcribeChunk = async (
+    const transcribeChunkOnce = async (
       chunkId: string,
-      chunk: VadChunk
+      wavBytes: Uint8Array
     ): Promise<{ text: string; lang: LangCode } | null> => {
-      const wavBytes = encodePcm16ToWav(chunk.pcmChunks, config.sampleRate);
       const form = new FormData();
       const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
       form.append('file', wavBlob, `${chunkId}.wav`);
@@ -92,6 +125,27 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
       return { text, lang };
     };
 
+    const transcribeChunk = async (
+      chunkId: string,
+      chunk: VadChunk
+    ): Promise<{ text: string; lang: LangCode } | null> => {
+      const wavBytes = encodePcm16ToWav(chunk.pcmChunks, config.sampleRate);
+      let lastErr: unknown;
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        if (stopped || abortController.signal.aborted) return null;
+        try {
+          return await transcribeChunkOnce(chunkId, wavBytes);
+        } catch (err) {
+          lastErr = err;
+          if (attempt >= 2 || !isRetryableAsrError(err) || stopped || abortController.signal.aborted) {
+            throw err;
+          }
+          await sleepAbortable(250 * 2 ** attempt, abortController.signal);
+        }
+      }
+      throw lastErr;
+    };
+
     const pumpQueue = (): void => {
       while (!stopped && activeRequests < MAX_CONCURRENT_REQUESTS && queuedChunks.length > 0) {
         const chunk = queuedChunks.shift()!;
@@ -117,7 +171,13 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
         emitChain = emitChain.then(async () => {
           const result = await reqPromise;
           if (stopped || !result) return;
-          const segments = splitBatchIntoSubtitleSegments(result.text);
+
+          const dedupedText = lastCommittedText
+            ? deduplicateBoundaryOverlap(lastCommittedText, result.text)
+            : result.text;
+          if (!dedupedText) return;
+
+          const segments = splitBatchIntoSubtitleSegments(dedupedText);
           if (segments.length === 0) return;
 
           const totalSpan = Math.max(500, chunk.endMs - chunk.startMs);
@@ -127,6 +187,7 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
             const segStart = chunk.startMs + idx * sliceMs;
             const segEnd =
               idx === segments.length - 1 ? chunk.endMs : segStart + Math.max(400, sliceMs);
+            lastCommittedText = seg;
             callbacks.onFinal(segId, seg, result.lang, segStart, segEnd);
           });
         });
@@ -165,6 +226,8 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
       async stop(): Promise<void> {
         stopped = true;
         queuedChunks.length = 0;
+        lastCommittedText = '';
+        emitChain = Promise.resolve();
         abortController.abort();
         chunker.reset();
       }

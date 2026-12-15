@@ -19,11 +19,13 @@ import {
   LookaheadPretranslator,
   runTranslationBenchmark,
   TimelineStore,
+  TwoTierTranslationCache,
   type TranslationRunner
 } from '@omni-sub/core';
 import {
   isSniffableSubtitleRequest,
   normalizeLangCode,
+  parseHlsMasterSubtitlePlaylists,
   parseHlsSubtitlePlaylist,
   parseSubtitlePayload,
   pickBestTrack,
@@ -38,11 +40,13 @@ import {
 } from '@omni-sub/providers-mt';
 import { electPrimaryCandidate } from '@omni-sub/renderer';
 import { loadSettings, saveSettings } from '../lib/storage.js';
+import { createIndexedDbCacheStore } from '../lib/translation-cache-db.js';
 
 const SESSION_STORAGE_KEY = 'omnisub_active_session_v1';
 const OFFSCREEN_URL = 'offscreen.html';
 const DISPLAY_MODE_CYCLE: DisplayMode[] = ['bilingual', 'target-only', 'source-only', 'hidden'];
 const MAX_HLS_SEGMENTS_FETCH = 60;
+const WARMUP_COOLDOWN_MS = 5 * 60 * 1000;
 
 interface TabRuntime {
   candidates: Map<number, VideoCandidate>;
@@ -68,6 +72,10 @@ export default defineBackground(() => {
   const tabRuntimes = new Map<number, TabRuntime>();
   const uiPorts = new Set<chrome.runtime.Port>();
 
+  const translationCache = new TwoTierTranslationCache(createIndexedDbCacheStore(), 5000);
+  let lastWarmupKey = '';
+  let lastWarmupAt = 0;
+
   let session: ActiveSessionState = {
     activeTabId: null,
     activeFrameId: null,
@@ -83,8 +91,9 @@ export default defineBackground(() => {
   const chromeLid = createChromeLanguageDetector();
 
   const buildTabSessionState = (tabId: number | null): ActiveSessionState => {
+    const cacheHitRate = translationCache.getStatsSync().hitRate;
     if (session.isCapturingAudio && (tabId === null || session.activeTabId === tabId)) {
-      return session;
+      return { ...session, cacheHitRate };
     }
     if (tabId !== null) {
       const rt = tabRuntimes.get(tabId);
@@ -104,6 +113,7 @@ export default defineBackground(() => {
           activeTrackLabel: track?.label,
           pretranslatedCount: progress.translated,
           totalTrackCues: progress.total,
+          cacheHitRate,
           lastError: session.lastError
         };
       }
@@ -114,7 +124,8 @@ export default defineBackground(() => {
       activeTrackId: undefined,
       activeTrackLabel: undefined,
       pretranslatedCount: undefined,
-      totalTrackCues: undefined
+      totalTrackCues: undefined,
+      cacheHitRate
     };
   };
 
@@ -176,6 +187,31 @@ export default defineBackground(() => {
       temperature: cfg.qualityMt.temperature,
       enableStreaming: cfg.qualityMt.enableStreaming
     });
+  };
+
+  const clearLastError = (tabId?: number | null): void => {
+    if (!session.lastError) return;
+    session = { ...session, lastError: undefined };
+    void persistSession();
+    if (tabId !== undefined && tabId !== null) {
+      broadcastSessionToUi(tabId);
+    }
+  };
+
+  const maybeWarmupModel = async (force = false): Promise<void> => {
+    if (!force && !settings.enableModelWarmup) return;
+    if (settings.qualityMt.engine !== 'omlx-openai') return;
+    const key = `${settings.endpoint.baseUrl}|${settings.qualityMt.model}`;
+    const now = Date.now();
+    if (!force && key === lastWarmupKey && now - lastWarmupAt < WARMUP_COOLDOWN_MS) {
+      return;
+    }
+    lastWarmupKey = key;
+    lastWarmupAt = now;
+    const runner = buildQualityRunner(settings);
+    if (typeof runner.warmup === 'function') {
+      await runner.warmup().catch(() => {});
+    }
   };
 
   const dispatchCueToTab = (tabId: number, cue: SubtitleCue): void => {
@@ -249,7 +285,9 @@ export default defineBackground(() => {
         qualityTrack: qualityRunner,
         languageRouter: new LanguageRouter(chromeLid),
         timelineStore: sharedTimeline,
+        translationCache,
         onCueEmit: (cue) => dispatchCueToTab(tabId, cue),
+        onSuccess: () => clearLastError(tabId),
         onError: (err, phase) => {
           session = {
             ...session,
@@ -270,9 +308,11 @@ export default defineBackground(() => {
       {
         provider: qualityRunner,
         timelineStore: sharedTimeline,
+        translationCache,
         languageRouter: new LanguageRouter(chromeLid),
         onBatchSync: (cues) => dispatchBatchSyncToTab(tabId, cues),
         onCueReady: (cue) => dispatchCueToTab(tabId, cue),
+        onSuccess: () => clearLastError(tabId),
         onProgress: (translated, total) => {
           const current = tabRuntimes.get(tabId);
           if (!current) return;
@@ -300,7 +340,10 @@ export default defineBackground(() => {
         domainHint: settings.qualityMt.domainHint,
         lookaheadSec: settings.pretranslateLookaheadSec,
         contextWindowSize: settings.qualityMt.contextWindowSize,
-        concurrency: 3
+        concurrency: settings.enableBatchTranslation ? 2 : 3,
+        enableBatchTranslation: settings.enableBatchTranslation,
+        batchSize: settings.batchSize,
+        enableBackgroundPrefetch: settings.enableBackgroundPrefetch
       }
     );
 
@@ -459,11 +502,35 @@ export default defineBackground(() => {
         sourceType: 'L2_SNIFF'
       });
     } else {
-      const segmentUrls = parseHlsSubtitlePlaylist(rawText, url);
+      let segmentUrls = parseHlsSubtitlePlaylist(rawText, url);
+      let langHint = inferLangFromUrl(url);
+      if (segmentUrls.length === 0) {
+        const masterSubs = parseHlsMasterSubtitlePlaylists(rawText, url);
+        if (masterSubs.length > 0) {
+          const picked =
+            pickBestTrack(
+              masterSubs.map((s, idx) => ({
+                id: `hls-master-${idx}`,
+                label: s.name,
+                language: s.language,
+                sourceType: 'L2_SNIFF' as const,
+                url: s.url
+              })),
+              settings.bilingualPolicy
+            ) ?? { url: masterSubs[0]!.url, language: masterSubs[0]!.language };
+          if (picked.url) {
+            const mediaText = await fetchSubtitleTextFromBackground(picked.url, 'generic');
+            if (mediaText) {
+              segmentUrls = parseHlsSubtitlePlaylist(mediaText, picked.url);
+              langHint = picked.language || langHint;
+            }
+          }
+        }
+      }
       if (segmentUrls.length === 0) return;
       seeds = await fetchAndMergeHlsVttSegments(
         segmentUrls.slice(0, MAX_HLS_SEGMENTS_FETCH),
-        inferLangFromUrl(url)
+        langHint
       );
     }
 
@@ -578,7 +645,11 @@ export default defineBackground(() => {
     }
 
     settings = await loadSettings();
+    translationCache.setEnabled(settings.enablePersistentCache);
     const rt = getOrCreateTabRuntime(tabId);
+
+    // Warm up quality MT model in background while tabCapture initializes so first sentence has zero cold TTFT
+    void maybeWarmupModel(false);
 
     // If the user opened this tab before installing/reloading the extension, inject content.js automatically
     if (rt.ports.size === 0) {
@@ -678,6 +749,7 @@ export default defineBackground(() => {
 
   const syncSettingsToAllRuntimes = async (next: OmniSubSettings): Promise<void> => {
     settings = next;
+    translationCache.setEnabled(next.enablePersistentCache);
     const fast = buildFastRunner(next);
     const quality = buildQualityRunner(next);
 
@@ -696,7 +768,11 @@ export default defineBackground(() => {
         glossary: next.glossary,
         domainHint: next.qualityMt.domainHint,
         lookaheadSec: next.pretranslateLookaheadSec,
-        contextWindowSize: next.qualityMt.contextWindowSize
+        contextWindowSize: next.qualityMt.contextWindowSize,
+        concurrency: next.enableBatchTranslation ? 2 : 3,
+        enableBatchTranslation: next.enableBatchTranslation,
+        batchSize: next.batchSize,
+        enableBackgroundPrefetch: next.enableBackgroundPrefetch
       });
 
       for (const port of rt.ports.values()) {
@@ -723,6 +799,7 @@ export default defineBackground(() => {
   // Hydrate settings & session state on Service Worker startup
   void (async () => {
     settings = await loadSettings();
+    translationCache.setEnabled(settings.enablePersistentCache);
     try {
       const saved = await chrome.storage.session.get(SESSION_STORAGE_KEY);
       const restored = saved[SESSION_STORAGE_KEY] as ActiveSessionState | undefined;
@@ -780,6 +857,9 @@ export default defineBackground(() => {
         rt.candidates.set(frameId, { ...msg.candidate, tabId, frameId });
         if (rt.primaryFrameId === frameId || rt.primaryFrameId === null) {
           rt.currentPlaybackTimeMs = msg.candidate.currentTimeMs;
+        }
+        if (msg.candidate.playing) {
+          void maybeWarmupModel(false);
         }
         reelectPrimaryFrame(tabId);
         return;
@@ -909,6 +989,38 @@ export default defineBackground(() => {
         return;
       }
 
+      if (msg.type === 'L2_FULL_TRACK_LOADED') {
+        const seeds: ParsedCueSeed[] = msg.cues.map((c) => ({
+          ...c,
+          endMs: c.endMs ?? c.startMs + 3000,
+          sourceType: 'L2_TRACK'
+        }));
+        if (seeds.length === 0) return;
+
+        const track: CaptionTrackInfo = {
+          ...msg.track,
+          sourceType: 'L2_TRACK',
+          cueCount: seeds.length
+        };
+        rt.availableTracks.set(track.id, track);
+        rt.loadedPayloads.set(track.id, seeds);
+
+        const isLiveOnThisTab = session.isCapturingAudio && session.activeTabId === tabId;
+        const shouldActivate =
+          settings.preferNativeTracks &&
+          !rt.nativeTrackDisabled &&
+          !isLiveOnThisTab &&
+          rt.activeTrackMode !== 'L1' &&
+          (!rt.activeTrackId || rt.activeTrackId === track.id);
+
+        if (shouldActivate) {
+          loadSeedsIntoPretranslator(tabId, track, seeds);
+        } else {
+          broadcastSessionToUi(tabId);
+        }
+        return;
+      }
+
       if (msg.type === 'L2_CUE_DETECTED') {
         // Only handle live DOM TextTrack cues if no L1/L2 pretranslator track and no L3 capture are active
         if (!settings.preferNativeTracks || rt.nativeTrackDisabled) return;
@@ -1024,7 +1136,8 @@ export default defineBackground(() => {
                   availableTracks: rt ? Array.from(rt.availableTracks.values()) : [],
                   activeTrackId: rt?.activeTrackId ?? null,
                   pretranslatedCount: progress.translated,
-                  totalTrackCues: progress.total
+                  totalTrackCues: progress.total,
+                  cacheStats: translationCache.getStatsSync()
                 }
               };
             }
@@ -1096,6 +1209,23 @@ export default defineBackground(() => {
                 timeoutMs: settings.endpoint.timeoutMs
               });
               return { ok: true, health };
+            }
+
+            case 'WARMUP_MODEL': {
+              settings = await loadSettings();
+              await maybeWarmupModel(true);
+              return { ok: true };
+            }
+
+            case 'GET_CACHE_STATS': {
+              const cacheStats = await translationCache.getStats();
+              return { ok: true, cacheStats };
+            }
+
+            case 'CLEAR_TRANSLATION_CACHE': {
+              await translationCache.clear();
+              const cacheStats = await translationCache.getStats();
+              return { ok: true, cacheStats };
             }
 
             case 'RUN_BENCHMARK': {

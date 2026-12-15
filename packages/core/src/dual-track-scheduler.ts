@@ -6,10 +6,17 @@ import type {
   SubtitleSourceType,
   TargetLang
 } from '@omni-sub/protocol';
+import type { PackedBatchItem } from './batch-protocol.js';
 import { ContextWindowManager, type HistoryTurn } from './context-window.js';
 import { LanguageRouter } from './language-router.js';
 import { cleanTranslatedOutput, DraftStabilizer, isHallucination } from './postprocess.js';
+import { CircuitBreaker, isAbortError } from './resilience.js';
 import { TimelineStore } from './timeline-store.js';
+import {
+  buildTranslationCacheKey,
+  hashGlossary,
+  TwoTierTranslationCache
+} from './translation-cache.js';
 
 export interface TranslationInvokeContext {
   sourceLang: LangCode;
@@ -27,6 +34,15 @@ export interface TranslationRunner {
     onDelta: (partial: string) => void,
     signal?: AbortSignal
   ): Promise<string>;
+  /** Optional packed multi-cue SSE streaming batch translation (4x-8x faster for L1/L2 prefetch) */
+  translatePackedBatchStream?(
+    items: PackedBatchItem[],
+    ctx: TranslationInvokeContext,
+    onItemReady: (id: string, translatedText: string) => void,
+    signal?: AbortSignal
+  ): Promise<Record<string, string>>;
+  /** Optional silent 1-token warmup to pre-load local weights & warm KV cache */
+  warmup?(signal?: AbortSignal): Promise<void>;
 }
 
 export interface SchedulerRuntimeConfig {
@@ -43,8 +59,11 @@ export interface DualTrackSchedulerDeps {
   qualityTrack: TranslationRunner;
   languageRouter?: LanguageRouter;
   timelineStore?: TimelineStore;
+  translationCache?: TwoTierTranslationCache;
   contextWindow?: ContextWindowManager;
+  circuitBreaker?: CircuitBreaker;
   onCueEmit: (cue: SubtitleCue) => void;
+  onSuccess?: () => void;
   onError?: (err: Error, phase: 'fast' | 'quality') => void;
 }
 
@@ -59,18 +78,23 @@ interface QueuedFinalJob {
 
 /**
  * Dual-Track Scheduler balancing latency and translation fidelity:
- * - Fast track: translates live interim ASR drafts with <100ms latency & AbortController preemption.
- * - Quality track: serialized/backpressure-guarded queue carrying sliding context + glossary for
- *   SSE streaming refinement, replacing the draft cue in-place with monotonic revisions.
+ * - Checks two-tier persistent cache (L0 RAM + L1 IndexedDB) before any LLM call.
+ * - Fast track: translates live interim ASR drafts with <100ms latency & AbortController preemption,
+ *   gracefully falling back to debounced quality-track preview when fastTrack is unavailable.
+ * - Quality track: backpressure-guarded queue with rolling context + glossary + CircuitBreaker,
+ *   replacing the draft cue in-place with monotonic revisions.
  */
 export class DualTrackScheduler {
   readonly timeline: TimelineStore;
   readonly context: ContextWindowManager;
   readonly languageRouter: LanguageRouter;
+  readonly cache: TwoTierTranslationCache;
 
   private fastTrack: TranslationRunner | null;
   private qualityTrack: TranslationRunner;
   private config: SchedulerRuntimeConfig;
+  private glossaryHash: string;
+  private readonly breaker: CircuitBreaker;
   private readonly stabilizer = new DraftStabilizer(140);
   private readonly revisionCounter = new Map<string, number>();
 
@@ -85,14 +109,20 @@ export class DualTrackScheduler {
     this.qualityTrack = deps.qualityTrack;
     this.languageRouter = deps.languageRouter ?? new LanguageRouter();
     this.timeline = deps.timelineStore ?? new TimelineStore();
+    this.cache = deps.translationCache ?? new TwoTierTranslationCache();
     this.context = deps.contextWindow ?? new ContextWindowManager(config.contextWindowSize);
+    this.breaker = deps.circuitBreaker ?? new CircuitBreaker(4, 5000);
     this.config = config;
+    this.glossaryHash = hashGlossary(config.glossary);
   }
 
   updateConfig(config: Partial<SchedulerRuntimeConfig>): void {
     this.config = { ...this.config, ...config };
     if (config.contextWindowSize !== undefined) {
       this.context.setMaxSize(config.contextWindowSize);
+    }
+    if (config.glossary !== undefined) {
+      this.glossaryHash = hashGlossary(config.glossary);
     }
   }
 
@@ -105,6 +135,7 @@ export class DualTrackScheduler {
     }
     if (providers.qualityTrack !== undefined) {
       this.qualityTrack = providers.qualityTrack;
+      this.breaker.reset();
     }
   }
 
@@ -145,7 +176,6 @@ export class DualTrackScheduler {
     const existing = this.timeline.getById(params.cueId);
     const sourceType = params.sourceType ?? 'L3_ASR';
 
-    // Immediately show recognized source text so overlay feels zero-latency
     this.emitCue({
       id: params.cueId,
       revision: this.nextRevision(params.cueId),
@@ -160,8 +190,6 @@ export class DualTrackScheduler {
 
     if (!direction.shouldTranslate) return;
 
-    // Choose fastTrack when available; otherwise fall back to debounced qualityTrack preview
-    // so live interim speech never stays English-only when Chrome Translator is unavailable in SW.
     let runner: TranslationRunner | null = this.fastTrack;
     if (!runner) {
       const now = Date.now();
@@ -169,7 +197,8 @@ export class DualTrackScheduler {
         clean.length < 16 ||
         this.isDrainingQuality ||
         this.qualityQueue.length > 0 ||
-        now - this.lastFallbackDraftAt < 750
+        now - this.lastFallbackDraftAt < 750 ||
+        !this.breaker.canAttempt(now)
       ) {
         return;
       }
@@ -177,13 +206,23 @@ export class DualTrackScheduler {
       runner = this.qualityTrack;
     }
 
-    // Preempt any stale in-flight draft
-    this.activeFastAbort?.abort();
-    const abort = new AbortController();
-    this.activeFastAbort = abort;
-
-    const cacheKey = `${direction.targetLang}:${runner.id}:${clean}`;
-    const cached = this.timeline.getCachedTranslation(cacheKey);
+    // Check fast synchronous L0 cache first (prefers quality model cache hit when present!)
+    const qualityCacheKey = buildTranslationCacheKey({
+      modelId: this.qualityTrack.id,
+      targetLang: direction.targetLang,
+      glossaryHash: this.glossaryHash,
+      sourceText: clean
+    });
+    const runnerCacheKey = buildTranslationCacheKey({
+      modelId: runner.id,
+      targetLang: direction.targetLang,
+      glossaryHash: this.glossaryHash,
+      sourceText: clean
+    });
+    const cached =
+      this.cache.getSync(qualityCacheKey) ??
+      this.cache.getSync(runnerCacheKey) ??
+      this.timeline.getCachedTranslation(runnerCacheKey);
     if (cached) {
       this.emitCue({
         id: params.cueId,
@@ -194,10 +233,15 @@ export class DualTrackScheduler {
         targetLang: direction.targetLang,
         sourceText: clean,
         translatedText: cached,
-        sourceType
+        sourceType,
+        latencyMs: 0
       });
       return;
     }
+
+    this.activeFastAbort?.abort();
+    const abort = new AbortController();
+    this.activeFastAbort = abort;
 
     const startedAt = Date.now();
     try {
@@ -233,9 +277,11 @@ export class DualTrackScheduler {
       if (abort.signal.aborted) return;
       const cleanedFinal = cleanTranslatedOutput(translated);
       if (!cleanedFinal) return;
-      this.timeline.setCachedTranslation(cacheKey, cleanedFinal);
+      this.cache.set(runnerCacheKey, cleanedFinal);
+      this.timeline.setCachedTranslation(runnerCacheKey, cleanedFinal);
+      this.breaker.recordSuccess();
+      this.deps.onSuccess?.();
 
-      // Do not overwrite if quality track already finalized this cue
       const latest = this.timeline.getById(params.cueId);
       if (latest?.stage === 'final') return;
 
@@ -252,14 +298,13 @@ export class DualTrackScheduler {
         latencyMs: Date.now() - startedAt
       });
     } catch (err) {
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || isAbortError(err)) return;
       this.deps.onError?.(err instanceof Error ? err : new Error(String(err)), 'fast');
     }
   }
 
   /**
-   * Enqueue a finalized sentence (from VAD/ASR final or L1/L2 track) for context-aware quality translation.
-   * Implements backpressure: drops oldest queued items if speech outpaces local decode.
+   * Enqueue a finalized sentence (from VAD/ASR final or L2 track) for context-aware quality translation.
    */
   handleFinal(params: {
     cueId: string;
@@ -272,13 +317,11 @@ export class DualTrackScheduler {
     const clean = params.text.trim();
     if (!clean || isHallucination(clean)) return;
 
-    // Cancel any leftover draft translation for this utterance
     this.activeFastAbort?.abort();
     this.activeFastAbort = null;
 
     const maxQueue = this.config.maxQualityQueueSize ?? 8;
     if (this.qualityQueue.length >= maxQueue) {
-      // Drop oldest unstarted backlog to prevent unbounded live latency drift
       this.qualityQueue.shift();
     }
 
@@ -325,13 +368,22 @@ export class DualTrackScheduler {
         sourceLang: direction.sourceLang,
         targetLang: direction.targetLang,
         sourceText: job.text,
-        sourceType: job.sourceType
+        sourceType: job.sourceType,
+        latencyMs: 0
       });
       return;
     }
 
-    const cacheKey = `${direction.targetLang}:${this.qualityTrack.id}:${job.text}`;
-    const cached = this.timeline.getCachedTranslation(cacheKey);
+    const cacheKey = buildTranslationCacheKey({
+      modelId: this.qualityTrack.id,
+      targetLang: direction.targetLang,
+      glossaryHash: this.glossaryHash,
+      sourceText: job.text
+    });
+
+    // Check L0 RAM -> L1 IndexedDB persistent cache
+    const cached =
+      (await this.cache.getAsync(cacheKey)) ?? this.timeline.getCachedTranslation(cacheKey);
     if (cached) {
       this.context.push(job.text, cached);
       this.emitCue({
@@ -350,7 +402,6 @@ export class DualTrackScheduler {
       return;
     }
 
-    // Emit source immediately in case no interim partial preceded this final cue (e.g. chunked HTTP ASR or L2)
     const existing = this.timeline.getById(job.cueId);
     this.emitCue({
       id: job.cueId,
@@ -364,6 +415,23 @@ export class DualTrackScheduler {
       translatedText: existing?.translatedText,
       sourceType: job.sourceType
     });
+
+    // Respect circuit breaker cooldown so an offline oMLX doesn't stall the queue forever
+    if (!this.breaker.canAttempt()) {
+      this.emitCue({
+        id: job.cueId,
+        revision: this.nextRevision(job.cueId),
+        stage: 'final',
+        startMs: job.startMs,
+        endMs: job.endMs,
+        sourceLang: direction.sourceLang,
+        targetLang: direction.targetLang,
+        sourceText: job.text,
+        translatedText: existing?.translatedText,
+        sourceType: job.sourceType
+      });
+      return;
+    }
 
     const abort = new AbortController();
     this.activeQualityAbort = abort;
@@ -403,9 +471,12 @@ export class DualTrackScheduler {
       if (abort.signal.aborted) return;
       const cleaned = cleanTranslatedOutput(result);
       if (cleaned) {
+        this.cache.set(cacheKey, cleaned);
         this.timeline.setCachedTranslation(cacheKey, cleaned);
         this.context.push(job.text, cleaned);
       }
+      this.breaker.recordSuccess();
+      this.deps.onSuccess?.();
 
       this.emitCue({
         id: job.cueId,
@@ -421,9 +492,9 @@ export class DualTrackScheduler {
         latencyMs: Date.now() - startedAt
       });
     } catch (err) {
-      if (abort.signal.aborted) return;
+      if (abort.signal.aborted || isAbortError(err)) return;
+      this.breaker.recordFailure();
       this.deps.onError?.(err instanceof Error ? err : new Error(String(err)), 'quality');
-      // Still finalize with draft/source so the cue doesn't remain stuck in interim forever
       this.emitCue({
         id: job.cueId,
         revision: this.nextRevision(job.cueId),
@@ -443,7 +514,7 @@ export class DualTrackScheduler {
     }
   }
 
-  /** Wait until all queued quality-track translations finish (useful for tests & flush) */
+  /** Wait until all queued quality-track translations finish */
   async flush(): Promise<void> {
     while (this.isDrainingQuality || this.qualityQueue.length > 0) {
       await new Promise((r) => setTimeout(r, 10));
@@ -462,5 +533,6 @@ export class DualTrackScheduler {
     this.context.clear();
     this.timeline.clear();
     this.revisionCounter.clear();
+    this.breaker.reset();
   }
 }

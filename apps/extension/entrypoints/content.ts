@@ -122,7 +122,25 @@ export default defineContentScript({
       if (tracks.length > 0) {
         postToBg({ type: 'L2_TRACKS_DETECTED', tracks });
       }
-      l2Unsubscribe = l2Adapter.subscribe(video, (seed) => {
+
+      // Primary L2 path: extract full track upfront into LookaheadPretranslator (0ms pre-translated!)
+      const stopFull = l2Adapter.observeFullTracks(video, (track, cues) => {
+        if (isLiveCapturing || activeMode === 'L1') return;
+        postToBg({
+          type: 'L2_FULL_TRACK_LOADED',
+          track,
+          cues: cues.map((c) => ({
+            id: c.id,
+            startMs: c.startMs,
+            endMs: c.endMs,
+            sourceText: c.sourceText,
+            sourceLang: c.sourceLang
+          }))
+        });
+      });
+
+      // Fallback L2 path: reactive cuechange if a track populates cues only at playback time
+      const stopLive = l2Adapter.subscribe(video, (seed) => {
         if (isLiveCapturing || activeMode === 'L1') return;
         postToBg({
           type: 'L2_CUE_DETECTED',
@@ -138,6 +156,11 @@ export default defineContentScript({
           }
         });
       });
+
+      l2Unsubscribe = () => {
+        stopFull();
+        stopLive();
+      };
     };
 
     const syncMountState = (): void => {
@@ -148,6 +171,13 @@ export default defineContentScript({
         attachVideoTimeSync(video);
         attachL2TracksIfEnabled(video);
         frameSync.notifyTimelineUpdated();
+      } else if (isLiveCapturing && window === window.top) {
+        videoTimeCleanup?.();
+        videoTimeCleanup = null;
+        l2Unsubscribe?.();
+        l2Unsubscribe = null;
+        frameSync.detach();
+        overlay.mountViewport();
       } else {
         videoTimeCleanup?.();
         videoTimeCleanup = null;
@@ -259,10 +289,15 @@ export default defineContentScript({
             }
             break;
 
-          case 'SESSION_STATUS':
+          case 'SESSION_STATUS': {
+            const prevLive = isLiveCapturing;
             isLiveCapturing = msg.session.isCapturingAudio;
             activeMode = msg.session.mode;
+            if (prevLive !== isLiveCapturing && !currentVideoSnap?.video) {
+              syncMountState();
+            }
             break;
+          }
 
           case 'CUE_BATCH_SYNC':
             timeline.clear();
@@ -280,11 +315,14 @@ export default defineContentScript({
             if (isLiveCapturing) {
               if (currentVideoSnap?.video && currentVideoSnap.video.isConnected) {
                 overlay.mount(currentVideoSnap.video);
+              } else if (window === window.top) {
+                overlay.mountViewport();
               }
               overlay.renderCue(msg.cue);
               docPip.renderCue(msg.cue);
             } else if (isPrimaryFrame || window === window.top) {
               if (!currentVideoSnap?.video) {
+                if (window === window.top) overlay.mountViewport();
                 overlay.renderCue(msg.cue);
                 docPip.renderCue(msg.cue);
               } else {
