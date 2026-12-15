@@ -32,10 +32,11 @@ export class DocumentPipOverlay {
 
     if (this.isOpen()) {
       this.pipWin?.focus();
+      if (initialCue) this.renderCue(initialCue);
       return true;
     }
 
-    const win = await api.requestWindow({ width: 720, height: 156 });
+    const win = await api.requestWindow({ width: 760, height: 176 });
     this.pipWin = win;
 
     const doc = win.document;
@@ -43,34 +44,42 @@ export class DocumentPipOverlay {
     const style = doc.createElement('style');
     style.textContent = `
       * { box-sizing: border-box; margin: 0; padding: 0; }
-      body {
+      html, body {
+        width: 100%;
+        min-height: 100%;
         background: #0d1117;
         color: #f8fafc;
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      }
+      body {
         display: flex;
         flex-direction: column;
-        justify-content: center;
-        min-height: 100vh;
-        padding: 14px 20px;
+        justify-content: flex-start;
+        padding: 12px 18px;
         gap: 6px;
-        overflow: hidden;
+        overflow-y: auto;
       }
       .bar-meta {
         font-size: 11px;
         color: #64748b;
         letter-spacing: 0.04em;
         text-transform: uppercase;
+        flex-shrink: 0;
       }
       .src {
         font-size: 15px;
         color: #cbd5e1;
-        line-height: 1.4;
+        line-height: 1.42;
+        word-break: break-word;
+        overflow-wrap: anywhere;
       }
       .dst {
         font-size: 20px;
         font-weight: 600;
         color: #ffffff;
         line-height: 1.45;
+        word-break: break-word;
+        overflow-wrap: anywhere;
       }
     `;
     doc.head.appendChild(style);
@@ -111,25 +120,35 @@ export class DocumentPipOverlay {
   renderCue(cue: SubtitleCue | null): void {
     if (!this.isOpen() || !this.srcEl || !this.dstEl || !this.statusEl) return;
     if (!cue || this.displayMode === 'hidden') {
-      this.srcEl.textContent = '';
+      this.statusEl.textContent = 'OmniSub · 等待字幕...';
+      this.srcEl.textContent = cue ? '' : '等待视频语音或字幕...';
       this.dstEl.textContent = '';
       return;
     }
 
     const stageLabel =
       cue.stage === 'final' ? 'FINAL' : cue.stage === 'draft' ? 'DRAFT' : 'LIVE';
-    const latency = cue.latencyMs !== undefined ? ` · ${cue.latencyMs}ms` : '';
+    const latency = cue.latencyMs !== undefined && cue.latencyMs > 0 ? ` · ${cue.latencyMs}ms` : '';
     this.statusEl.textContent = `OmniSub · ${stageLabel}${latency}`;
+
+    const srcText = cue.sourceText.trim();
+    const dstText = (cue.translatedText ?? '').trim();
 
     if (this.displayMode === 'source-only') {
       this.srcEl.textContent = '';
-      this.dstEl.textContent = cue.sourceText;
+      this.dstEl.textContent = srcText;
     } else if (this.displayMode === 'target-only') {
       this.srcEl.textContent = '';
-      this.dstEl.textContent = cue.translatedText || cue.sourceText;
+      this.dstEl.textContent = dstText || srcText;
     } else {
-      this.srcEl.textContent = cue.sourceText;
-      this.dstEl.textContent = cue.translatedText ?? '';
+      this.srcEl.textContent = srcText;
+      this.dstEl.textContent = dstText;
+    }
+
+    try {
+      this.pipWin?.scrollTo(0, this.pipWin.document.body.scrollHeight);
+    } catch {
+      // ignore
     }
   }
 

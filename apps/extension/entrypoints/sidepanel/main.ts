@@ -160,11 +160,15 @@ async function loadTabTranscript(tabId: number | null): Promise<void> {
   const statusResp = await rpc({ type: 'GET_STATUS', tabId: tabId ?? undefined });
   if (statusResp.ok && 'status' in statusResp) {
     updateSessionBadge(statusResp.status.session);
+    docPip.setDisplayMode(statusResp.status.settings.displayMode);
   }
 
   const transcriptResp = await rpc({ type: 'GET_TRANSCRIPT', tabId: tabId ?? undefined });
   if (transcriptResp.ok && 'cues' in transcriptResp) {
     for (const c of transcriptResp.cues) store.upsert(c);
+  }
+  if (docPip.isOpen()) {
+    docPip.renderCue(store.getLatest() ?? null);
   }
   scheduleRender(true);
 }

@@ -237,6 +237,16 @@ export class PopoverSubtitleOverlay {
       return;
     }
 
+    if (this.host?.isConnected && typeof this.host.showPopover === 'function') {
+      try {
+        if (!this.host.matches(':popover-open')) {
+          this.host.showPopover();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     this.boxEl.classList.remove('hidden');
 
     if (this.displayMode === 'source-only') {

@@ -5,6 +5,12 @@ describe('providers-mt', () => {
   it('classifies oMLX models into asr vs mt-llm and recommends optimal prompt presets', () => {
     expect(classifyDiscoveredModel('Qwen3-ASR-1.7B')).toMatchObject({ category: 'asr' });
     expect(classifyDiscoveredModel('whisper-large-v3-turbo')).toMatchObject({ category: 'asr' });
+    expect(classifyDiscoveredModel('distil_streaming_conformer_80ms_v2')).toMatchObject({
+      category: 'asr'
+    });
+    expect(classifyDiscoveredModel('cohere-transcribe-2.0-nano-8bit')).toMatchObject({
+      category: 'asr'
+    });
     expect(classifyDiscoveredModel('Hy-MT3-30B-A3B-MLX-4bit')).toMatchObject({
       category: 'mt-llm',
       recommendedPreset: 'hy-mt3'

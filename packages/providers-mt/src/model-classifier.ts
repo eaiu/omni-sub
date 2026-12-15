@@ -7,8 +7,13 @@ const ASR_PATTERNS = [
   /parakeet/i,
   /moonshine/i,
   /paraformer/i,
-  /voxtral.*transcribe/i,
-  /funasr/i,
+  /conformer/i,
+  /transcribe/i,
+  /nemotron.*speech/i,
+  /firered.*asr/i,
+  /wav2vec/i,
+  /hubert/i,
+  /fun[-_]?asr/i,
   /(?:^|[-_/])(?:asr|stt)(?:$|[-_/])/i
 ];
 

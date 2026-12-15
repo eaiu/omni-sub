@@ -1,5 +1,10 @@
 import type { LangCode } from '@omni-sub/protocol';
 import type { AsrCallbacks, AsrSession, AsrSessionConfig, IAsrProvider } from './types.js';
+import {
+  cleanAsrText,
+  extractCompletedSentences,
+  splitBatchIntoSubtitleSegments
+} from './sentence-segmenter.js';
 import { computePcm16Rms } from './wav-encoder.js';
 
 /**
@@ -23,17 +28,24 @@ interface OmlxRealtimeServerEvent {
 }
 
 /**
- * Zero-hop oMLX Realtime STT WebSocket provider.
+ * Zero-hop oMLX Realtime STT WebSocket provider with client-side incremental sentence segmentation
+ * and silence/stall auto-commit.
+ *
  * Protocol verified against jundot/omlx `/v1/audio/transcriptions/realtime`:
  * 1. Connect WS
  * 2. Send JSON `{ type: "start", model, api_key?, language? }`
  * 3. Wait for `{ type: "ready" }`
  * 4. Stream 16 kHz mono Int16 PCM as binary frames
  * 5. Send `{ type: "stop" }` on shutdown
+ *
+ * Because oMLX streams continuous `transcript.delta` events without emitting per-sentence
+ * `transcript.done`, this provider incrementally splits completed sentences on `.!?。！？`,
+ * soft-splits long clauses, and commits trailing text after brief pauses so every sentence
+ * enters the translation pipeline immediately.
  */
 export class OmlxRealtimeWsProvider implements IAsrProvider {
   readonly id = 'omlx-realtime-ws' as const;
-  readonly displayName = 'oMLX Realtime WebSocket (16kHz PCM16)';
+  readonly displayName = 'oMLX Realtime WebSocket (16kHz PCM16 流式)';
   readonly supportsCodeSwitching = true;
 
   async startSession(config: AsrSessionConfig, callbacks: AsrCallbacks): Promise<AsrSession> {
@@ -41,11 +53,19 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
     let ws: WebSocket | null = null;
     let isReady = false;
     let stopped = false;
+
     let cueSeq = 0;
     let activeCueId = `omlx-ws-${++cueSeq}`;
     let activeCueStartMs = 0;
     let latestVideoTimeMs = 0;
-    let partialBuffer = '';
+    let lastDetectedLang: LangCode = config.languageHint;
+
+    // Track full cumulative server stream (for servers sending full text) & uncommitted tail
+    let lastCumulativeRaw = '';
+    let uncommittedText = '';
+    let trailingSilenceMs = 0;
+    let stallCommitTimer: ReturnType<typeof setTimeout> | null = null;
+
     const pendingFrames: ArrayBuffer[] = [];
     const MAX_PENDING_FRAMES = 40;
 
@@ -55,6 +75,66 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
       if (lower.startsWith('zh') || lower.includes('chinese')) return 'zh';
       if (lower.startsWith('en') || lower.includes('english')) return 'en';
       return config.languageHint;
+    };
+
+    const clearStallTimer = (): void => {
+      if (stallCommitTimer) {
+        clearTimeout(stallCommitTimer);
+        stallCommitTimer = null;
+      }
+    };
+
+    const commitSegment = (segmentText: string, lang: LangCode): void => {
+      const clean = cleanAsrText(segmentText);
+      if (!clean) return;
+      const startMs = activeCueStartMs || Math.max(0, latestVideoTimeMs - 1500);
+      const endMs = Math.max(startMs + 500, latestVideoTimeMs);
+      callbacks.onFinal(activeCueId, clean, lang, startMs, endMs);
+      activeCueId = `omlx-ws-${++cueSeq}`;
+      activeCueStartMs = latestVideoTimeMs;
+    };
+
+    const commitUncommittedTail = (): void => {
+      clearStallTimer();
+      const tail = cleanAsrText(uncommittedText);
+      uncommittedText = '';
+      if (!tail) return;
+      const segments = splitBatchIntoSubtitleSegments(tail);
+      for (const seg of segments) {
+        commitSegment(seg, lastDetectedLang);
+      }
+      activeCueStartMs = 0;
+    };
+
+    const armStallCommitTimer = (): void => {
+      clearStallTimer();
+      if (!uncommittedText.trim() || stopped) return;
+      const stallMs = Math.max(1000, Math.min(2200, config.vadSilenceMs * 3));
+      stallCommitTimer = setTimeout(() => {
+        if (!stopped && uncommittedText.trim()) {
+          commitUncommittedTail();
+        }
+      }, stallMs);
+    };
+
+    const processIncomingUncommitted = (lang: LangCode): void => {
+      lastDetectedLang = lang;
+      const { committed, remainder } = extractCompletedSentences(uncommittedText);
+      if (committed.length > 0) {
+        for (const sentence of committed) {
+          commitSegment(sentence, lang);
+        }
+        uncommittedText = remainder;
+      }
+
+      const cleanRem = cleanAsrText(uncommittedText);
+      if (cleanRem) {
+        if (activeCueStartMs === 0) activeCueStartMs = latestVideoTimeMs;
+        callbacks.onPartial(activeCueId, cleanRem, lang, activeCueStartMs);
+        armStallCommitTimer();
+      } else {
+        clearStallTimer();
+      }
     };
 
     const connect = (): Promise<void> =>
@@ -98,7 +178,6 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
           if (msg.type === 'ready') {
             isReady = true;
             clearTimeout(handshakeTimer);
-            // Flush buffered PCM frames captured during handshake
             while (pendingFrames.length > 0 && socket.readyState === WebSocket.OPEN) {
               socket.send(pendingFrames.shift()!);
             }
@@ -131,18 +210,24 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
             msg.type === 'partial' ||
             msg.type === 'interim'
           ) {
-            const text = (msg.text ?? msg.transcript ?? '').trim();
-            const delta = msg.delta ?? '';
-            if (text) {
-              partialBuffer = text;
-            } else if (delta) {
-              partialBuffer = `${partialBuffer}${delta}`;
+            const lang = mapLang(msg.language);
+            const rawDelta = msg.delta ?? '';
+            const rawFull = (msg.text ?? msg.transcript ?? '').trim();
+
+            if (rawDelta) {
+              uncommittedText = `${uncommittedText}${rawDelta}`;
+            } else if (rawFull) {
+              // Handle servers emitting cumulative text vs per-segment text
+              if (lastCumulativeRaw && rawFull.startsWith(lastCumulativeRaw)) {
+                const newlyAdded = rawFull.slice(lastCumulativeRaw.length);
+                uncommittedText = `${uncommittedText}${newlyAdded}`;
+              } else if (rawFull !== lastCumulativeRaw) {
+                uncommittedText = rawFull;
+              }
+              lastCumulativeRaw = rawFull;
             }
-            const clean = partialBuffer.trim();
-            if (clean) {
-              if (activeCueStartMs === 0) activeCueStartMs = latestVideoTimeMs;
-              callbacks.onPartial(activeCueId, clean, mapLang(msg.language), activeCueStartMs);
-            }
+
+            processIncomingUncommitted(lang);
             return;
           }
 
@@ -153,14 +238,27 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
             msg.type === 'final' ||
             msg.type === 'done'
           ) {
-            const finalText = (msg.text ?? msg.transcript ?? partialBuffer).trim();
-            if (finalText) {
-              const startMs = activeCueStartMs || Math.max(0, latestVideoTimeMs - 1500);
-              const endMs = Math.max(startMs + 500, latestVideoTimeMs);
-              callbacks.onFinal(activeCueId, finalText, mapLang(msg.language), startMs, endMs);
+            clearStallTimer();
+            const lang = mapLang(msg.language);
+            const rawDone = (msg.text ?? msg.transcript ?? '').trim();
+            let toCommit = uncommittedText;
+
+            if (rawDone) {
+              if (lastCumulativeRaw && rawDone.startsWith(lastCumulativeRaw)) {
+                toCommit = `${uncommittedText}${rawDone.slice(lastCumulativeRaw.length)}`;
+              } else if (!lastCumulativeRaw && !uncommittedText) {
+                toCommit = rawDone;
+              } else if (rawDone.length > 0 && !uncommittedText) {
+                toCommit = rawDone;
+              }
             }
-            partialBuffer = '';
-            activeCueId = `omlx-ws-${++cueSeq}`;
+
+            uncommittedText = '';
+            lastCumulativeRaw = '';
+            const segments = splitBatchIntoSubtitleSegments(toCommit);
+            for (const seg of segments) {
+              commitSegment(seg, lang);
+            }
             activeCueStartMs = 0;
           }
         };
@@ -181,6 +279,7 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
 
         socket.onclose = () => {
           isReady = false;
+          clearStallTimer();
           if (!settled) {
             clearTimeout(handshakeTimer);
             settled = true;
@@ -198,14 +297,25 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
         if (stopped) return;
         latestVideoTimeMs = videoTimeMs;
 
+        const frameDurationMs = (pcm16.length / (config.sampleRate || 16000)) * 1000;
         const rms = computePcm16Rms(pcm16);
         const isSpeech = rms >= config.vadRmsThreshold;
         callbacks.onAudioLevel?.(rms, isSpeech);
-        if (isSpeech && activeCueStartMs === 0) {
-          activeCueStartMs = videoTimeMs;
+
+        if (isSpeech) {
+          trailingSilenceMs = 0;
+          if (activeCueStartMs === 0) {
+            activeCueStartMs = videoTimeMs;
+          }
+        } else if (uncommittedText.trim()) {
+          trailingSilenceMs += frameDurationMs;
+          const silenceLimit = Math.max(650, config.vadSilenceMs);
+          if (trailingSilenceMs >= silenceLimit) {
+            trailingSilenceMs = 0;
+            commitUncommittedTail();
+          }
         }
 
-        // Copy into exact-sized ArrayBuffer before sending
         const exactBuf = pcm16.buffer.slice(
           pcm16.byteOffset,
           pcm16.byteOffset + pcm16.byteLength
@@ -219,23 +329,12 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
       },
 
       async flush(): Promise<void> {
-        if (partialBuffer.trim()) {
-          const startMs = activeCueStartMs || Math.max(0, latestVideoTimeMs - 1000);
-          callbacks.onFinal(
-            activeCueId,
-            partialBuffer.trim(),
-            config.languageHint,
-            startMs,
-            Math.max(startMs + 500, latestVideoTimeMs)
-          );
-          partialBuffer = '';
-          activeCueId = `omlx-ws-${++cueSeq}`;
-          activeCueStartMs = 0;
-        }
+        commitUncommittedTail();
       },
 
       async stop(): Promise<void> {
         stopped = true;
+        clearStallTimer();
         pendingFrames.length = 0;
         if (ws && ws.readyState === WebSocket.OPEN) {
           try {
@@ -243,7 +342,6 @@ export class OmlxRealtimeWsProvider implements IAsrProvider {
           } catch {
             // ignore send failure on shutdown
           }
-          // Brief grace period for final transcript.done, then close
           await new Promise((r) => setTimeout(r, 120));
           ws.close();
         }

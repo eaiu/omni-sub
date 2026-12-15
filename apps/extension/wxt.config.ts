@@ -10,7 +10,7 @@ export default defineConfig({
     short_name: 'OmniSub',
     description:
       'Universal bilingual (EN↔ZH) real-time video subtitles for YouTube, Bilibili, Kick & any embedded video powered by local oMLX on Apple Silicon.',
-    version: '0.2.0',
+    version: '0.2.1',
     minimum_chrome_version: '116',
     permissions: [
       'tabCapture',

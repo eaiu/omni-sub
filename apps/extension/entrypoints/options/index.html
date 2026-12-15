@@ -57,8 +57,8 @@
             <label class="field">
               <span>ASR 传输引擎</span>
               <select id="asrEngineSelect">
-                <option value="omlx-realtime-ws">oMLX Realtime WebSocket (16kHz PCM16 流式)</option>
-                <option value="omlx-chunked-http">oMLX VAD 分片 HTTP (支持热词 prompt 偏置)</option>
+                <option value="omlx-chunked-http">oMLX VAD 智能分片 HTTP（推荐：3.6s 硬断句 + 实时双语 + 热词偏置）</option>
+                <option value="omlx-realtime-ws">oMLX Realtime WebSocket（16kHz 流式 + 自动标点分句）</option>
                 <option value="chrome-local-speech">Chrome 139+ 端侧语音识别 (零后端兜底)</option>
               </select>
             </label>

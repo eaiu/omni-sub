@@ -175,8 +175,8 @@ function collectPatch(): Partial<OmniSubSettings> {
       languageHint: asrLangSelect.value as LangCode,
       hotwords: currentSettings.asr.hotwords,
       vadRmsThreshold: Number(vadRmsInput.value) || 0.012,
-      vadSilenceMs: Number(vadSilenceInput.value) || 420,
-      maxChunkMs: Number(maxChunkInput.value) || 6500
+      vadSilenceMs: Number(vadSilenceInput.value) || 320,
+      maxChunkMs: Number(maxChunkInput.value) || 3600
     },
     fastTrack: {
       engine: fastTrackEngineSelect.value as FastTrackEngineId,

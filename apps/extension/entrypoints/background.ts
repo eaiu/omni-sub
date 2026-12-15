@@ -186,8 +186,8 @@ export default defineBackground(() => {
         safePost(targetPort, { type: 'CUE_UPSERT', cue });
       }
     } else if (rt) {
-      const topPort = rt.ports.get(0);
-      if (topPort) safePost(topPort, { type: 'CUE_UPSERT', cue });
+      const fallbackPort = rt.ports.get(0) ?? rt.ports.values().next().value;
+      if (fallbackPort) safePost(fallbackPort, { type: 'CUE_UPSERT', cue });
     }
 
     for (const port of uiPorts) {
@@ -579,6 +579,19 @@ export default defineBackground(() => {
 
     settings = await loadSettings();
     const rt = getOrCreateTabRuntime(tabId);
+
+    // If the user opened this tab before installing/reloading the extension, inject content.js automatically
+    if (rt.ports.size === 0) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          files: ['content-scripts/content.js']
+        });
+        await new Promise((r) => setTimeout(r, 220));
+      } catch {
+        // Ignore restricted chrome:// or browser internal pages
+      }
+    }
 
     // Pause any active L1/L2 pretranslator before L3 ASR takes over the timeline
     if (rt.pretranslator.hasTrack()) {

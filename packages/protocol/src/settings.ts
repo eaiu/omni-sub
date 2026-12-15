@@ -109,13 +109,13 @@ export const DEFAULT_SETTINGS: OmniSubSettings = {
     timeoutMs: 15000
   },
   asr: {
-    engine: 'omlx-realtime-ws',
+    engine: 'omlx-chunked-http',
     model: 'Qwen3-ASR-1.7B',
     languageHint: 'auto',
     hotwords: [],
     vadRmsThreshold: 0.012,
-    vadSilenceMs: 420,
-    maxChunkMs: 6500
+    vadSilenceMs: 320,
+    maxChunkMs: 3600
   },
   fastTrack: {
     engine: 'chrome-translator',

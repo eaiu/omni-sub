@@ -1,14 +1,20 @@
 import type { LangCode } from '@omni-sub/protocol';
 import type { AsrCallbacks, AsrSession, AsrSessionConfig, IAsrProvider } from './types.js';
+import { splitBatchIntoSubtitleSegments } from './sentence-segmenter.js';
 import { encodePcm16ToWav, VadChunker, type VadChunk } from './wav-encoder.js';
 
 /**
  * VAD-Chunked HTTP STT provider targeting OpenAI-compatible `POST /v1/audio/transcriptions`
- * (fully supported by oMLX with Qwen3-ASR / Whisper, including `prompt` vocabulary biasing).
+ * (fully supported by oMLX with Qwen3-ASR / Whisper / Parakeet, including `prompt` vocabulary biasing).
+ *
+ * Features:
+ * - Guaranteed hard maxChunkMs segmentation so non-stop rapid speech (e.g. Kick streams) never stalls.
+ * - Up to 2 concurrent pipelined transcription requests with strictly ordered cue emission.
+ * - Automatic sentence splitting when a single audio chunk contains multiple spoken sentences.
  */
 export class OmlxChunkedHttpProvider implements IAsrProvider {
   readonly id = 'omlx-chunked-http' as const;
-  readonly displayName = 'oMLX VAD 分片 HTTP (支持热词 prompt 偏置)';
+  readonly displayName = 'oMLX VAD 智能分片 HTTP（推荐：硬断句 + 热词偏置）';
   readonly supportsCodeSwitching = true;
 
   async startSession(config: AsrSessionConfig, callbacks: AsrCallbacks): Promise<AsrSession> {
@@ -23,7 +29,10 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
     let stopped = false;
     let cueSeq = 0;
     let latestVideoTimeMs = 0;
-    let inFlight = Promise.resolve();
+    let emitChain = Promise.resolve();
+    let activeRequests = 0;
+    const MAX_CONCURRENT_REQUESTS = 2;
+    const queuedChunks: VadChunk[] = [];
     const abortController = new AbortController();
 
     const buildPromptBias = (): string | undefined => {
@@ -36,61 +45,101 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
       return `Vocabulary: ${list.join(', ')}.`;
     };
 
-    const submitChunk = (chunk: VadChunk): void => {
-      const cueId = `omlx-http-${++cueSeq}`;
+    const transcribeChunk = async (
+      chunkId: string,
+      chunk: VadChunk
+    ): Promise<{ text: string; lang: LangCode } | null> => {
       const wavBytes = encodePcm16ToWav(chunk.pcmChunks, config.sampleRate);
+      const form = new FormData();
+      const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+      form.append('file', wavBlob, `${chunkId}.wav`);
+      form.append('model', config.model);
+      form.append('response_format', 'json');
+      if (config.languageHint === 'en' || config.languageHint === 'zh') {
+        form.append('language', config.languageHint);
+      }
+      const biasPrompt = buildPromptBias();
+      if (biasPrompt) {
+        form.append('prompt', biasPrompt);
+      }
 
-      inFlight = inFlight.then(async () => {
-        if (stopped) return;
-        try {
-          const form = new FormData();
-          const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
-          form.append('file', wavBlob, `${cueId}.wav`);
-          form.append('model', config.model);
-          form.append('response_format', 'json');
-          if (config.languageHint === 'en' || config.languageHint === 'zh') {
-            form.append('language', config.languageHint);
-          }
-          const biasPrompt = buildPromptBias();
-          if (biasPrompt) {
-            form.append('prompt', biasPrompt);
-          }
+      const headers: Record<string, string> = {};
+      if (config.apiKey?.trim()) {
+        headers['Authorization'] = `Bearer ${config.apiKey.trim()}`;
+      }
 
-          const headers: Record<string, string> = {};
-          if (config.apiKey?.trim()) {
-            headers['Authorization'] = `Bearer ${config.apiKey.trim()}`;
-          }
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: form,
+        signal: abortController.signal
+      });
 
-          const resp = await fetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: form,
-            signal: abortController.signal
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        throw new Error(`HTTP ${resp.status}: ${body.slice(0, 180)}`);
+      }
+
+      const json = (await resp.json()) as { text?: string; language?: string };
+      const text = (json.text ?? '').trim();
+      if (!text) return null;
+
+      const lang: LangCode = json.language?.toLowerCase().startsWith('zh')
+        ? 'zh'
+        : json.language?.toLowerCase().startsWith('en')
+          ? 'en'
+          : config.languageHint;
+      return { text, lang };
+    };
+
+    const pumpQueue = (): void => {
+      while (!stopped && activeRequests < MAX_CONCURRENT_REQUESTS && queuedChunks.length > 0) {
+        const chunk = queuedChunks.shift()!;
+        const chunkBaseId = `omlx-http-${++cueSeq}`;
+        activeRequests += 1;
+
+        // Kick off HTTP request immediately (up to 2 in-flight), but serialize emission order
+        const reqPromise = transcribeChunk(chunkBaseId, chunk)
+          .catch((err) => {
+            if (!abortController.signal.aborted && !stopped) {
+              callbacks.onError(
+                err instanceof Error ? err : new Error(`oMLX HTTP STT 失败: ${String(err)}`),
+                false
+              );
+            }
+            return null;
+          })
+          .finally(() => {
+            activeRequests = Math.max(0, activeRequests - 1);
+            pumpQueue();
           });
 
-          if (!resp.ok) {
-            const body = await resp.text().catch(() => '');
-            throw new Error(`HTTP ${resp.status}: ${body.slice(0, 180)}`);
-          }
+        emitChain = emitChain.then(async () => {
+          const result = await reqPromise;
+          if (stopped || !result) return;
+          const segments = splitBatchIntoSubtitleSegments(result.text);
+          if (segments.length === 0) return;
 
-          const json = (await resp.json()) as { text?: string; language?: string };
-          const text = (json.text ?? '').trim();
-          if (text) {
-            const lang: LangCode = json.language?.toLowerCase().startsWith('zh')
-              ? 'zh'
-              : json.language?.toLowerCase().startsWith('en')
-                ? 'en'
-                : config.languageHint;
-            callbacks.onFinal(cueId, text, lang, chunk.startMs, chunk.endMs);
-          }
-        } catch (err) {
-          if (abortController.signal.aborted || stopped) return;
-          callbacks.onError(
-            err instanceof Error ? err : new Error(`oMLX HTTP STT 失败: ${String(err)}`),
-            false
-          );
-        }
-      });
+          const totalSpan = Math.max(500, chunk.endMs - chunk.startMs);
+          const sliceMs = Math.round(totalSpan / segments.length);
+          segments.forEach((seg, idx) => {
+            const segId = segments.length === 1 ? chunkBaseId : `${chunkBaseId}-${idx + 1}`;
+            const segStart = chunk.startMs + idx * sliceMs;
+            const segEnd =
+              idx === segments.length - 1 ? chunk.endMs : segStart + Math.max(400, sliceMs);
+            callbacks.onFinal(segId, seg, result.lang, segStart, segEnd);
+          });
+        });
+      }
+    };
+
+    const submitChunk = (chunk: VadChunk): void => {
+      // Drop oldest unstarted audio chunk if local ASR ever falls behind live speech
+      if (queuedChunks.length >= 3) {
+        queuedChunks.shift();
+      }
+      queuedChunks.push(chunk);
+      pumpQueue();
     };
 
     return {
@@ -107,11 +156,15 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
       async flush(): Promise<void> {
         const trailing = chunker.flush(latestVideoTimeMs);
         if (trailing) submitChunk(trailing);
-        await inFlight;
+        while (queuedChunks.length > 0 || activeRequests > 0) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await emitChain;
       },
 
       async stop(): Promise<void> {
         stopped = true;
+        queuedChunks.length = 0;
         abortController.abort();
         chunker.reset();
       }

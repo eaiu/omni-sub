@@ -57,12 +57,11 @@ export default defineContentScript({
     });
 
     const frameSync = new FrameSyncController(timeline, (cue) => {
-      // During live capture, live incoming cues take immediate precedence;
-      // during L1/L2 native track playback or VOD rewind, frameSync drives exact rendering.
-      if (!isLiveCapturing || cue) {
-        overlay.renderCue(cue);
-        docPip.renderCue(cue);
-      }
+      // During live L3 audio capture, session-clock cues render directly on CUE_UPSERT;
+      // FrameSyncController drives L1/L2 native timelines and post-capture VOD rewind.
+      if (isLiveCapturing) return;
+      overlay.renderCue(cue);
+      docPip.renderCue(cue);
     });
 
     const postToBg = (msg: ContentToBgMessage): void => {
@@ -278,10 +277,14 @@ export default defineContentScript({
           case 'CUE_UPSERT':
             timeline.upsert(msg.cue);
             latestLiveCue = msg.cue;
-            if (isPrimaryFrame || window === window.top) {
-              // On live capture or audio-only page, render latest cue immediately;
-              // for L1/L2 native track timelines, let FrameSyncController pick the cue at video.currentTime.
-              if (isLiveCapturing || !currentVideoSnap?.video) {
+            if (isLiveCapturing) {
+              if (currentVideoSnap?.video && currentVideoSnap.video.isConnected) {
+                overlay.mount(currentVideoSnap.video);
+              }
+              overlay.renderCue(msg.cue);
+              docPip.renderCue(msg.cue);
+            } else if (isPrimaryFrame || window === window.top) {
+              if (!currentVideoSnap?.video) {
                 overlay.renderCue(msg.cue);
                 docPip.renderCue(msg.cue);
               } else {

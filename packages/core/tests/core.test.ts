@@ -216,4 +216,36 @@ describe('DualTrackScheduler & BenchmarkRunner', () => {
     expect(report.summaries[0]?.failCount).toBe(0);
     expect(report.summaries[0]?.avgTokPerSec).toBeGreaterThan(0);
   });
+
+  it('falls back to qualityTrack preview for partial cues when fastTrack is unavailable', async () => {
+    const emitted: SubtitleCue[] = [];
+    const qualityRunner: TranslationRunner = {
+      id: 'quality-fallback',
+      translateStream: vi.fn(async (_text, _ctx, onDelta) => {
+        onDelta('实时兜底译文');
+        return '实时兜底译文';
+      })
+    };
+
+    const scheduler = new DualTrackScheduler(
+      {
+        fastTrack: null,
+        qualityTrack: qualityRunner,
+        onCueEmit: (cue) => emitted.push(cue)
+      },
+      {
+        bilingualPolicy: 'en-to-zh',
+        contextWindowSize: 4
+      }
+    );
+
+    await scheduler.handlePartial({
+      cueId: 'live-1',
+      text: 'This is a streaming sentence with no Chrome Translator',
+      startMs: 500
+    });
+
+    const draft = emitted.find((c) => c.stage === 'draft');
+    expect(draft?.translatedText).toBe('实时兜底译文');
+  });
 });

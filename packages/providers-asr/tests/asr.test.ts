@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildOmlxRealtimeWsUrl,
+  cleanAsrText,
   computePcm16Rms,
   encodePcm16ToWav,
+  extractCompletedSentences,
+  splitBatchIntoSubtitleSegments,
   VadChunker
 } from '../src/index.js';
 
@@ -40,16 +43,34 @@ describe('providers-asr utilities', () => {
     const silentFrame = new Int16Array(3200); // 200ms silence
     const loudFrame = new Int16Array(3200).fill(6000); // 200ms speech (~0.18 RMS)
 
-    // Pre-roll silence
     expect(chunker.push(silentFrame, 200).committed).toBeUndefined();
-    // 400ms of speech
     expect(chunker.push(loudFrame, 400).committed).toBeUndefined();
     expect(chunker.push(loudFrame, 600).committed).toBeUndefined();
-    // 200ms silence -> still under 400ms threshold
     expect(chunker.push(silentFrame, 800).committed).toBeUndefined();
-    // 400ms silence -> commits utterance (includes 200ms pre-roll + 400ms speech + 400ms silence)
     const result = chunker.push(silentFrame, 1000);
     expect(result.committed).toBeDefined();
     expect(result.committed!.pcmChunks.length).toBe(5);
+  });
+
+  it('splits continuous streaming ASR bursts into crisp sentence cues while protecting decimals and abbreviations', () => {
+    expect(cleanAsrText('language English<asr_text> <|en|> Hello world!')).toBe('Hello world!');
+
+    const stream =
+      "Guys, guys, guys! I'm under cooking. Got locked in. Top left. Okay, that's it. Hold on, wait for";
+    const { committed, remainder } = extractCompletedSentences(stream);
+    expect(committed.length).toBeGreaterThanOrEqual(2);
+    expect(remainder).toBe('Hold on, wait for');
+
+    // Does not split on decimals or Dr.
+    const abbrev = extractCompletedSentences('Dr. Smith tested v0.2.1 at 3.5 seconds. Next up');
+    expect(abbrev.committed).toEqual(['Dr. Smith tested v0.2.1 at 3.5 seconds.']);
+    expect(abbrev.remainder).toBe('Next up');
+
+    // Batch mode flushes trailing clause cleanly and soft-splits overly long unpunctuated speech
+    const longUnpunctuated =
+      'so basically when the streamer never pauses for breath we still need to cut clean clauses around a comma, so the bilingual subtitle shows up fast without waiting twenty seconds';
+    const segs = splitBatchIntoSubtitleSegments(longUnpunctuated);
+    expect(segs.length).toBeGreaterThanOrEqual(2);
+    expect(segs.every((s) => s.length <= 135)).toBe(true);
   });
 });

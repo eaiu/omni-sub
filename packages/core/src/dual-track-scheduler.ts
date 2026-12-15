@@ -76,6 +76,7 @@ export class DualTrackScheduler {
 
   private activeFastAbort: AbortController | null = null;
   private activeQualityAbort: AbortController | null = null;
+  private lastFallbackDraftAt = 0;
   private qualityQueue: QueuedFinalJob[] = [];
   private isDrainingQuality = false;
 
@@ -121,7 +122,8 @@ export class DualTrackScheduler {
 
   /**
    * Handle interim streaming ASR partial transcript.
-   * Emits source immediately, then fires an abortable fast-track draft translation.
+   * Emits source immediately, then fires an abortable fast-track draft translation
+   * (gracefully falling back to debounced quality-track preview if fastTrack is unavailable).
    */
   async handlePartial(params: {
     cueId: string;
@@ -156,14 +158,31 @@ export class DualTrackScheduler {
       sourceType
     });
 
-    if (!direction.shouldTranslate || !this.fastTrack) return;
+    if (!direction.shouldTranslate) return;
 
-    // Preempt any stale in-flight fast-track draft
+    // Choose fastTrack when available; otherwise fall back to debounced qualityTrack preview
+    // so live interim speech never stays English-only when Chrome Translator is unavailable in SW.
+    let runner: TranslationRunner | null = this.fastTrack;
+    if (!runner) {
+      const now = Date.now();
+      if (
+        clean.length < 16 ||
+        this.isDrainingQuality ||
+        this.qualityQueue.length > 0 ||
+        now - this.lastFallbackDraftAt < 750
+      ) {
+        return;
+      }
+      this.lastFallbackDraftAt = now;
+      runner = this.qualityTrack;
+    }
+
+    // Preempt any stale in-flight draft
     this.activeFastAbort?.abort();
     const abort = new AbortController();
     this.activeFastAbort = abort;
 
-    const cacheKey = `${direction.targetLang}:${this.fastTrack.id}:${clean}`;
+    const cacheKey = `${direction.targetLang}:${runner.id}:${clean}`;
     const cached = this.timeline.getCachedTranslation(cacheKey);
     if (cached) {
       this.emitCue({
@@ -182,7 +201,7 @@ export class DualTrackScheduler {
 
     const startedAt = Date.now();
     try {
-      const translated = await this.fastTrack.translateStream(
+      const translated = await runner.translateStream(
         clean,
         {
           sourceLang: direction.sourceLang,
@@ -257,7 +276,7 @@ export class DualTrackScheduler {
     this.activeFastAbort?.abort();
     this.activeFastAbort = null;
 
-    const maxQueue = this.config.maxQualityQueueSize ?? 4;
+    const maxQueue = this.config.maxQualityQueueSize ?? 8;
     if (this.qualityQueue.length >= maxQueue) {
       // Drop oldest unstarted backlog to prevent unbounded live latency drift
       this.qualityQueue.shift();
@@ -436,6 +455,7 @@ export class DualTrackScheduler {
     this.activeFastAbort = null;
     this.activeQualityAbort?.abort();
     this.activeQualityAbort = null;
+    this.lastFallbackDraftAt = 0;
     this.qualityQueue = [];
     this.stabilizer.reset();
     this.languageRouter.reset();
