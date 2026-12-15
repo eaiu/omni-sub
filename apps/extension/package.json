@@ -1,0 +1,24 @@
+{
+  "name": "@omni-sub/extension",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "zip": "wxt zip",
+    "typecheck": "wxt prepare && tsc --noEmit"
+  },
+  "dependencies": {
+    "@omni-sub/protocol": "workspace:*",
+    "@omni-sub/core": "workspace:*",
+    "@omni-sub/providers-asr": "workspace:*",
+    "@omni-sub/providers-mt": "workspace:*",
+    "@omni-sub/adapters-site": "workspace:*",
+    "@omni-sub/renderer": "workspace:*"
+  },
+  "devDependencies": {
+    "wxt": "^0.21.5"
+  },
+  "license": "MIT"
+}

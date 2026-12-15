@@ -1,0 +1,140 @@
+import type {
+  ActiveSessionState,
+  CaptionTrackInfo,
+  LangCode,
+  SubtitleCue,
+  VideoCandidate
+} from './cue.js';
+import type { BenchmarkCandidateSpec, BenchmarkRunReport } from './benchmark.js';
+import type { DiscoveredModel, OmniSubSettings } from './settings.js';
+
+/** Messages sent over chrome.runtime.connect() long-lived Port between Content <-> Background */
+export type ContentToBgMessage =
+  | { type: 'CONTENT_READY'; pageUrl: string; isTopFrame: boolean }
+  | { type: 'VIDEO_STATE_UPDATE'; candidate: Omit<VideoCandidate, 'tabId' | 'frameId'> }
+  | { type: 'VIDEO_TIME_UPDATE'; currentTimeMs: number; seeking?: boolean }
+  | { type: 'VIDEO_REMOVED'; videoId: string }
+  | { type: 'L2_TRACKS_DETECTED'; tracks: CaptionTrackInfo[] }
+  | { type: 'L2_CUE_DETECTED'; cue: Omit<SubtitleCue, 'translatedText' | 'targetLang'> }
+  | {
+      type: 'L1_TRACKS_DISCOVERED';
+      platform: 'youtube' | 'bilibili';
+      videoKey: string;
+      tracks: CaptionTrackInfo[];
+    }
+  | {
+      type: 'L1_SUBTITLE_PAYLOAD';
+      platform: 'youtube' | 'bilibili';
+      videoKey: string;
+      trackId: string;
+      language: string;
+      format: 'yt-json3' | 'yt-xml' | 'bili-json' | 'vtt';
+      rawBody: string;
+      url: string;
+    }
+  | { type: 'REQUEST_OPEN_PIP' }
+  | { type: 'PING'; ts: number };
+
+export type BgToContentMessage =
+  | { type: 'ELECTION_STATUS'; isPrimaryFrame: boolean; videoId?: string }
+  | { type: 'CUE_UPSERT'; cue: SubtitleCue }
+  | { type: 'CUE_BATCH_SYNC'; cues: SubtitleCue[] }
+  | { type: 'CUE_CLEAR' }
+  | { type: 'SETTINGS_UPDATED'; settings: OmniSubSettings }
+  | { type: 'COMMAND_OPEN_PIP' }
+  | { type: 'COMMAND_SEEK_VIDEO'; timeMs: number }
+  | {
+      type: 'COMMAND_FETCH_L1_TRACK';
+      platform: 'youtube' | 'bilibili';
+      videoKey: string;
+      trackId: string;
+      language: string;
+      url: string;
+    }
+  | { type: 'SESSION_STATUS'; session: ActiveSessionState }
+  | { type: 'PONG'; ts: number };
+
+/** Messages sent between Background <-> Offscreen Document */
+export type BgToOffscreenMessage =
+  | {
+      type: 'OFFSCREEN_START_CAPTURE';
+      tabId: number;
+      streamId: string;
+      settings: OmniSubSettings;
+      mutePageAudio: boolean;
+    }
+  | { type: 'OFFSCREEN_STOP_CAPTURE' }
+  | { type: 'OFFSCREEN_SET_MUTE_PAGE'; muted: boolean }
+  | { type: 'OFFSCREEN_UPDATE_SETTINGS'; settings: OmniSubSettings };
+
+export type OffscreenToBgMessage =
+  | { type: 'OFFSCREEN_READY' }
+  | { type: 'OFFSCREEN_CAPTURE_STARTED'; tabId: number; engine: string }
+  | { type: 'OFFSCREEN_CAPTURE_STOPPED'; tabId: number; reason?: string }
+  | {
+      type: 'OFFSCREEN_ASR_PARTIAL';
+      tabId: number;
+      cueId: string;
+      text: string;
+      lang: LangCode;
+      timestampMs: number;
+    }
+  | {
+      type: 'OFFSCREEN_ASR_FINAL';
+      tabId: number;
+      cueId: string;
+      text: string;
+      lang: LangCode;
+      startMs: number;
+      endMs: number;
+    }
+  | { type: 'OFFSCREEN_ASR_ERROR'; tabId: number; error: string; fatal: boolean }
+  | { type: 'OFFSCREEN_AUDIO_LEVEL'; tabId: number; rms: number; isSpeech: boolean };
+
+/** Request/Response RPCs from Popup / SidePanel / Options -> Background */
+export type UiRequest =
+  | { type: 'GET_STATUS'; tabId?: number }
+  | { type: 'START_LIVE_CAPTURE'; tabId: number; streamId?: string }
+  | { type: 'STOP_LIVE_CAPTURE' }
+  | { type: 'TOGGLE_MUTE_PAGE'; muted: boolean }
+  | { type: 'SELECT_SUBTITLE_TRACK'; tabId: number; trackId: string }
+  | { type: 'DISABLE_NATIVE_TRACK'; tabId: number }
+  | { type: 'GET_SETTINGS' }
+  | { type: 'UPDATE_SETTINGS'; patch: Partial<OmniSubSettings> }
+  | { type: 'FETCH_OMLX_MODELS'; baseUrl?: string; apiKey?: string }
+  | { type: 'HEALTH_CHECK'; baseUrl?: string; apiKey?: string }
+  | { type: 'RUN_BENCHMARK'; candidates: BenchmarkCandidateSpec[]; suiteFilter?: string[] }
+  | { type: 'GET_TRANSCRIPT'; tabId?: number }
+  | { type: 'CLEAR_TRANSCRIPT'; tabId?: number }
+  | { type: 'OPEN_PIP_ACTIVE_TAB'; tabId: number }
+  | { type: 'SEEK_ACTIVE_TAB'; tabId: number; timeMs: number };
+
+export interface HealthCheckResult {
+  ok: boolean;
+  baseUrl: string;
+  latencyMs?: number;
+  modelCount?: number;
+  error?: string;
+}
+
+export interface UiStatusResponse {
+  session: ActiveSessionState;
+  settings: OmniSubSettings;
+  activeTabId: number | null;
+  hasPrimaryVideo: boolean;
+  transcriptCount: number;
+  availableTracks: CaptionTrackInfo[];
+  activeTrackId: string | null;
+  pretranslatedCount: number;
+  totalTrackCues: number;
+}
+
+export type UiResponse =
+  | { ok: true; status: UiStatusResponse }
+  | { ok: true; settings: OmniSubSettings }
+  | { ok: true; models: DiscoveredModel[] }
+  | { ok: true; health: HealthCheckResult }
+  | { ok: true; report: BenchmarkRunReport }
+  | { ok: true; cues: SubtitleCue[] }
+  | { ok: true }
+  | { ok: false; error: string };

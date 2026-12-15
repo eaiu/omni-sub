@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a playback, subtitle interception, ASR/MT, or rendering issue
+labels: ['bug']
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: site
+    attributes:
+      label: Target website / video player
+      placeholder: e.g. YouTube, Bilibili, Kick VOD, embedded iframe player
+  - type: dropdown
+    id: pipeline
+    attributes:
+      label: Active pipeline mode
+      options:
+        - L1 Native API (YouTube / Bilibili)
+        - L2 Network Sniffer / HTML5 <track>
+        - L3 Live Audio Capture (tabCapture)
+        - Options / Benchmark Lab
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: e.g. macOS 15, M2 Max 64GB, Chrome 145, oMLX 0.x, Hy-MT3-7B-MLX-6bit
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...

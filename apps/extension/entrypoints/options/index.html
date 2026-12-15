@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="manifest.open_in_tab" content="true" />
+    <title>OmniSub — 模型配置 &amp; Benchmark 测速台</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <div>
+          <h1>OmniSub 模型控制中心</h1>
+          <p class="desc">面向 Apple Silicon + oMLX 的全站双语字幕配置、四槽位热切换与性能测速实验台</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="saveToast" class="toast hidden">已保存并热生效</span>
+          <button id="saveBtn" class="btn-primary">保存配置并立即热生效</button>
+        </div>
+      </header>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="config">模型与引擎配置</button>
+        <button class="tab" data-tab="benchmark">Benchmark 测速实验台</button>
+        <button class="tab" data-tab="style">样式与术语表</button>
+      </nav>
+
+      <!-- TAB 1: CONFIG -->
+      <section id="tab-config" class="tab-panel active">
+        <div class="card">
+          <div class="card-head">
+            <h2>1. 本机 oMLX / OpenAI 兼容服务端点</h2>
+            <div class="inline-actions">
+              <span id="connStatus" class="status-pill">未检测</span>
+              <button id="discoverBtn" class="btn-secondary">测试连接 &amp; 刷新模型列表</button>
+            </div>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>Base URL（默认 oMLX 端口 8000）</span>
+              <input id="baseUrlInput" type="text" placeholder="http://127.0.0.1:8000" />
+            </label>
+            <label class="field">
+              <span>API Key（可选，留空表示无鉴权）</span>
+              <input id="apiKeyInput" type="password" placeholder="sk-... 或留空" />
+            </label>
+          </div>
+          <p class="hint">
+            所有本机请求均由 Service Worker / Offscreen Document 发起，已规避 Chrome 142–147+ Content Script Local Network Access 拦截。
+          </p>
+        </div>
+
+        <div class="card">
+          <h2>2. 槽位一 · 实时语音识别（ASR，用于 Kick 回放 / 无字幕视频）</h2>
+          <div class="grid-3">
+            <label class="field">
+              <span>ASR 传输引擎</span>
+              <select id="asrEngineSelect">
+                <option value="omlx-realtime-ws">oMLX Realtime WebSocket (16kHz PCM16 流式)</option>
+                <option value="omlx-chunked-http">oMLX VAD 分片 HTTP (支持热词 prompt 偏置)</option>
+                <option value="chrome-local-speech">Chrome 139+ 端侧语音识别 (零后端兜底)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>ASR 模型 ID（可从列表选或手填）</span>
+              <input id="asrModelInput" list="asrModelsList" placeholder="Qwen3-ASR-1.7B" />
+              <datalist id="asrModelsList"></datalist>
+            </label>
+            <label class="field">
+              <span>音频语言提示</span>
+              <select id="asrLangSelect">
+                <option value="auto">自动检测（推荐，支持中英混杂）</option>
+                <option value="en">优先英文 (EN)</option>
+                <option value="zh">优先中文 (ZH)</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-3" style="margin-top: 12px">
+            <label class="field">
+              <span>VAD 能量阈值 (RMS)</span>
+              <input id="vadRmsInput" type="number" step="0.002" min="0.002" max="0.1" />
+            </label>
+            <label class="field">
+              <span>停顿断句时长 (ms)</span>
+              <input id="vadSilenceInput" type="number" step="50" min="200" max="1500" />
+            </label>
+            <label class="field">
+              <span>最长连续分片 (ms)</span>
+              <input id="maxChunkInput" type="number" step="500" min="2000" max="15000" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>3. 槽位二 &amp; 三 · 快慢双轨翻译引擎（支持零重启热切换）</h2>
+          <div class="grid-3">
+            <label class="field">
+              <span>快轨草稿引擎（未定稿毫秒级预览）</span>
+              <select id="fastTrackEngineSelect">
+                <option value="chrome-translator">Chrome 138+ 内置 Translator API (&lt;50ms, 0 内存)</option>
+                <option value="omlx-fast">oMLX 轻量模型快轨</option>
+                <option value="none">关闭快轨（仅等慢轨定稿）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>快轨模型（仅选 oMLX 快轨时生效）</span>
+              <input id="fastModelInput" list="mtModelsList" placeholder="Hy-MT3-1.8B" />
+            </label>
+            <label class="field">
+              <span>双语方向策略</span>
+              <select id="policySelect">
+                <option value="auto-bilingual">智能双向 (EN→ZH / ZH→EN / 混杂→ZH)</option>
+                <option value="en-to-zh">固定英译中 (EN / Mixed → ZH)</option>
+                <option value="zh-to-en">固定中译英 (ZH → EN)</option>
+                <option value="zh-skip-translation">纯中文跳过翻译</option>
+              </select>
+            </label>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="grid-3">
+            <label class="field">
+              <span>慢轨精翻引擎</span>
+              <select id="qualityEngineSelect">
+                <option value="omlx-openai">oMLX OpenAI 兼容 SSE 流式</option>
+                <option value="chrome-translator">Chrome 138+ 内置 Translator（纯离线）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>精翻主力模型 ID（支持热切换）</span>
+              <input id="qualityModelInput" list="mtModelsList" placeholder="Hy-MT3-7B-MLX-6bit" />
+              <datalist id="mtModelsList"></datalist>
+            </label>
+            <label class="field">
+              <span>Prompt 模板策略</span>
+              <select id="promptPresetSelect">
+                <option value="hy-mt3">Hy-MT3 官方精简模板（无 System Prompt）</option>
+                <option value="translategemma">TranslateGemma 直接翻译模板</option>
+                <option value="qwen-no-think">Qwen3 / 通用 LLM（强制关闭 Thinking + 前缀缓存）</option>
+                <option value="custom">自定义 Prompt 模板</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="grid-3" style="margin-top: 12px">
+            <label class="field">
+              <span>上下文滑动窗口（前 N 句）</span>
+              <input id="contextWindowInput" type="number" min="0" max="10" />
+            </label>
+            <label class="field">
+              <span>Temperature</span>
+              <input id="tempInput" type="number" step="0.05" min="0" max="1" />
+            </label>
+            <label class="field">
+              <span>内容领域偏好</span>
+              <select id="domainHintSelect">
+                <option value="general">通用综合</option>
+                <option value="gaming">游戏直播 / Kick 黑话</option>
+                <option value="livestream">日常口语 / 访谈直播</option>
+                <option value="tech">编程 / AI / 硬核技术讲座</option>
+              </select>
+            </label>
+          </div>
+
+          <label id="customPromptField" class="field hidden" style="margin-top: 12px">
+            <span>自定义 Prompt 模板（可用变量：{{target_lang_name}}, {{glossary_block}}, {{context_block}}, {{source_text}}）</span>
+            <textarea id="customPromptInput" rows="5"></textarea>
+          </label>
+        </div>
+      </section>
+
+      <!-- TAB 2: BENCHMARK LAB -->
+      <section id="tab-benchmark" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>M2 Max 本地模型 Benchmark 测速实验台</h2>
+              <p class="hint">
+                内置 4 类标准双语语料（Kick 直播游戏黑话 EN→ZH、技术讲座 EN→ZH、B站中英混杂 Mixed→ZH、中译英 ZH→EN），一键横向实测冷/热 TTFT、P95 延迟、tok/s 与逐句译文质量。
+              </p>
+            </div>
+            <div class="inline-actions">
+              <button id="refreshBenchModelsBtn" class="btn-secondary">刷新 oMLX 模型</button>
+              <button id="runBenchBtn" class="btn-primary">开始实测 Benchmark</button>
+            </div>
+          </div>
+
+          <div class="bench-add-row">
+            <input id="manualBenchModelInput" type="text" placeholder="手动添加候选模型 ID（如 Hy-MT3-30B-A3B-MLX-4bit）" />
+            <select id="manualBenchPresetSelect">
+              <option value="hy-mt3">hy-mt3 模板</option>
+              <option value="translategemma">translategemma 模板</option>
+              <option value="qwen-no-think">qwen-no-think 模板</option>
+            </select>
+            <button id="addManualBenchBtn" class="btn-secondary">加入对比列表</button>
+          </div>
+
+          <div id="benchCandidatesBox" class="candidate-list"></div>
+          <div id="benchProgress" class="progress-banner hidden"></div>
+        </div>
+
+        <div id="benchResultsWrap" class="hidden">
+          <div class="card">
+            <h2>性能指标横向对比（按平均延迟排序）</h2>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>候选模型</th>
+                    <th>Prompt 模板</th>
+                    <th>冷启动 TTFT</th>
+                    <th>热启动均 TTFT (KV Cache)</th>
+                    <th>平均单句耗时</th>
+                    <th>P95 耗时</th>
+                    <th>估算 tok/s</th>
+                    <th>通过率</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="benchSummaryBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>逐句译文并排质量对照</h2>
+            <div id="benchDetailContainer" class="detail-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: STYLE & GLOSSARY -->
+      <section id="tab-style" class="tab-panel">
+        <div class="card">
+          <h2>字幕外观与行为</h2>
+          <div class="grid-3">
+            <label class="field">
+              <span>原文基础字号 (px)</span>
+              <input id="fontSizeInput" type="number" min="12" max="42" />
+            </label>
+            <label class="field">
+              <span>译文字号倍率</span>
+              <input id="targetScaleInput" type="number" step="0.05" min="0.8" max="1.6" />
+            </label>
+            <label class="field">
+              <span>背景不透明度 (0.2–1.0)</span>
+              <input id="bgOpacityInput" type="number" step="0.05" min="0.2" max="1" />
+            </label>
+          </div>
+          <div class="grid-3" style="margin-top: 12px">
+            <label class="field">
+              <span>双语上下顺序</span>
+              <select id="orderSelect">
+                <option value="source-top">原文在上 · 译文在下</option>
+                <option value="target-top">译文在上 · 原文在下</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>L1/L2 向前预翻译窗口 (秒)</span>
+              <input id="pretranslateLookaheadInput" type="number" step="5" min="15" max="180" />
+            </label>
+            <label class="field checkbox-field">
+              <input id="hoverPauseInput" type="checkbox" />
+              <span>鼠标悬停在字幕上时自动暂停视频</span>
+            </label>
+          </div>
+          <div class="grid-2" style="margin-top: 12px">
+            <label class="field checkbox-field">
+              <input id="preferNativeTracksInput" type="checkbox" />
+              <span>优先直采 YouTube / B站原生字幕 (L1) 及 &lt;track&gt; 轨道 (L2)</span>
+            </label>
+            <label class="field checkbox-field">
+              <input id="enableNetworkSnifferInput" type="checkbox" />
+              <span>启用只读 webRequest 网络嗅探（自动发现全站 .vtt / .srt / HLS 字幕）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>自定义领域术语表（同时注入翻译 Prompt 与 oMLX ASR 热词偏置）</h2>
+          <p class="hint">每行一条，格式为 <code>英文或原词 = 期望译文</code>，例如 <code>KV cache = KV 缓存</code>。</p>
+          <textarea id="glossaryInput" rows="8" placeholder="KV cache = KV 缓存&#10;jungler = 打野&#10;push mid = 推中路"></textarea>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

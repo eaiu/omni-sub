@@ -1,0 +1,16 @@
+name: Feature Request
+description: Suggest a new site adapter, ASR/MT provider, or UX improvement
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature summary
+      description: Describe the feature and what problem it solves.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design (optional)
+      description: Any thoughts on which package or provider slot this belongs in.

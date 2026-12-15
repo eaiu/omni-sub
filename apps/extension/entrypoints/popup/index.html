@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OmniSub</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="logo-dot"></span>
+        <div>
+          <h1>OmniSub</h1>
+          <span class="subtitle">全站双语实时字幕 · oMLX</span>
+        </div>
+      </div>
+      <span id="healthBadge" class="badge badge-muted">检测 oMLX...</span>
+    </header>
+
+    <main class="main">
+      <section class="card">
+        <button id="toggleCaptureBtn" class="btn-primary">
+          <span id="toggleCaptureLabel">开启当前标签页实时字幕</span>
+          <kbd>⌥⇧L</kbd>
+        </button>
+        <div id="errorBanner" class="error-banner hidden"></div>
+        <div class="meta-row">
+          <span id="modePill" class="mode-pill">待机</span>
+          <span id="sessionInfo">检测视频中...</span>
+        </div>
+        <div class="meta-row secondary-meta">
+          <label class="toggle-inline">
+            <input type="checkbox" id="mutePageToggle" />
+            <span>静音网页但保留字幕 (仅 L3 实时音频)</span>
+          </label>
+        </div>
+      </section>
+
+      <section id="nativeTrackCard" class="card hidden">
+        <div class="field-label">
+          <span>原生字幕轨道 (L1 / L2)</span>
+          <span id="pretranslateProgress" class="progress-text">就绪</span>
+        </div>
+        <select id="trackSelect" class="select"></select>
+        <div class="progress-bar-wrap">
+          <div id="pretranslateBar" class="progress-bar-fill"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="field-label">显示模式 <kbd>⌥⇧D</kbd></div>
+        <div class="seg-group" id="displayModeGroup">
+          <button data-mode="bilingual" class="seg-btn">双语</button>
+          <button data-mode="target-only" class="seg-btn">仅译文</button>
+          <button data-mode="source-only" class="seg-btn">仅原文</button>
+          <button data-mode="hidden" class="seg-btn">隐藏</button>
+        </div>
+
+        <div class="field-label" style="margin-top: 12px">双语方向策略</div>
+        <select id="policySelect" class="select">
+          <option value="auto-bilingual">智能双向 (EN→ZH / ZH→EN / 混杂→ZH)</option>
+          <option value="en-to-zh">固定英译中 (EN / Mixed → ZH)</option>
+          <option value="zh-to-en">固定中译英 (ZH → EN)</option>
+          <option value="zh-skip-translation">纯中文跳过翻译 (仅翻外语与混杂)</option>
+        </select>
+      </section>
+
+      <section class="card compact">
+        <div class="model-line">
+          <span class="muted">ASR</span>
+          <strong id="asrModelPill">-</strong>
+        </div>
+        <div class="model-line">
+          <span class="muted">精翻</span>
+          <strong id="mtModelPill">-</strong>
+        </div>
+      </section>
+
+      <footer class="actions-grid">
+        <button id="openSidePanelBtn" class="btn-secondary">实时字幕本 / 悬浮窗</button>
+        <button id="openOptionsBtn" class="btn-secondary">模型切换 &amp; 测速台</button>
+      </footer>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,45 @@
+{
+  "name": "omni-sub",
+  "version": "0.2.0",
+  "description": "Universal Chromium Manifest V3 bilingual (EN↔ZH) video subtitle extension powered by local oMLX.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eaiu/omni-sub.git"
+  },
+  "homepage": "https://github.com/eaiu/omni-sub#readme",
+  "bugs": {
+    "url": "https://github.com/eaiu/omni-sub/issues"
+  },
+  "keywords": [
+    "chrome-extension",
+    "manifest-v3",
+    "bilingual-subtitles",
+    "omlx",
+    "mlx",
+    "apple-silicon",
+    "real-time-translation",
+    "youtube",
+    "bilibili",
+    "kick"
+  ],
+  "scripts": {
+    "dev": "pnpm --filter @omni-sub/extension dev",
+    "build": "pnpm --filter @omni-sub/extension build",
+    "zip": "pnpm --filter @omni-sub/extension zip",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^22.0.0",
+    "happy-dom": "^20.0.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1",
+    "vitest": "^5.1.2"
+  }
+}

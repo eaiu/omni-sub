@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OmniSub 实时双语字幕本</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="toolbar">
+      <div class="title-row">
+        <h1>实时双语字幕本</h1>
+        <span id="livePill" class="pill">待机</span>
+      </div>
+      <div class="search-row">
+        <input
+          id="searchInput"
+          class="search-input"
+          type="search"
+          placeholder="搜索原文或译文关键词..."
+        />
+        <span id="countBadge" class="count-badge">0 句</span>
+      </div>
+      <div class="btn-row">
+        <button id="pipBtn" class="btn accent">置顶悬浮字幕窗 (PiP)</button>
+        <button id="exportSrtBtn" class="btn">导出 SRT</button>
+        <button id="exportMdBtn" class="btn">导出 MD</button>
+        <button id="clearBtn" class="btn danger">清空</button>
+      </div>
+    </header>
+
+    <main id="transcriptList" class="transcript-list">
+      <div class="empty">打开 YouTube/B站/任意带字幕网页将自动预翻译，或按 <kbd>⌥⇧L</kbd> 开启 L3 实时音频双语字幕（点击任意卡片可跳转回看）。</div>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

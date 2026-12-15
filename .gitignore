@@ -1,0 +1,9 @@
+node_modules/
+.output/
+.wxt/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.local
