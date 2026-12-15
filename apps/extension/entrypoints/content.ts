@@ -13,6 +13,7 @@ import {
   FrameSyncController,
   FrameVideoTracker,
   PopoverSubtitleOverlay,
+  VideoTimeShiftEngine,
   type LocalVideoSnapshot
 } from '@omni-sub/renderer';
 
@@ -34,12 +35,35 @@ export default defineContentScript({
     let l2Unsubscribe: (() => void) | null = null;
     let videoTimeCleanup: (() => void) | null = null;
 
+    // Subbed-Sync Buffer Lock state
+    let pausedByBufferLock = false;
+    let bufferLockSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
     // Buffer MAIN-world messages arriving before Port connects
     const pendingMainMessages: ContentToBgMessage[] = [];
 
     const timeline = new TimelineStore(10_000, 4_000);
     const l2Adapter = new Html5TrackAdapter();
     const docPip = new DocumentPipOverlay();
+    const timeShift = new VideoTimeShiftEngine();
+
+    const releaseBufferLock = (notifySkipped = false): void => {
+      if (bufferLockSafetyTimer) {
+        clearTimeout(bufferLockSafetyTimer);
+        bufferLockSafetyTimer = null;
+      }
+      overlay.setStatusPill(null, false);
+      if (pausedByBufferLock) {
+        pausedByBufferLock = false;
+        const v = currentVideoSnap?.video;
+        if (v && v.isConnected && v.paused) {
+          void v.play().catch(() => {});
+        }
+      }
+      if (notifySkipped) {
+        postToBg({ type: 'BUFFER_LOCK_SKIPPED' });
+      }
+    };
 
     const overlay = new PopoverSubtitleOverlay(settings.overlayStyle, {
       onPositionYChange: (percent) => {
@@ -53,12 +77,14 @@ export default defineContentScript({
             patch: { overlayStyle: settings.overlayStyle }
           })
           .catch(() => {});
+      },
+      onSkipStatus: () => {
+        releaseBufferLock(true);
       }
     });
 
     const frameSync = new FrameSyncController(timeline, (cue) => {
-      // During live L3 audio capture, session-clock cues render directly on CUE_UPSERT;
-      // FrameSyncController drives L1/L2 native timelines and post-capture VOD rewind.
+      // During live L3 audio capture, cues render on CUE_UPSERT (realtime) or VideoTimeShiftEngine clock
       if (isLiveCapturing) return;
       overlay.renderCue(cue);
       docPip.renderCue(cue);
@@ -97,7 +123,14 @@ export default defineContentScript({
 
       const onTimeUpdate = () => sendTime(false);
       const onSeeked = () => sendTime(true);
-      const onPlay = () => sendTime(true);
+      const onPlay = () => {
+        if (pausedByBufferLock) {
+          // User manually pressed play -> honor user intent and skip buffer lock
+          pausedByBufferLock = false;
+          releaseBufferLock(true);
+        }
+        sendTime(true);
+      };
 
       video.addEventListener('timeupdate', onTimeUpdate);
       video.addEventListener('seeked', onSeeked);
@@ -179,6 +212,8 @@ export default defineContentScript({
         frameSync.detach();
         overlay.mountViewport();
       } else {
+        releaseBufferLock(false);
+        timeShift.stop();
         videoTimeCleanup?.();
         videoTimeCleanup = null;
         l2Unsubscribe?.();
@@ -188,11 +223,27 @@ export default defineContentScript({
       }
     };
 
-    // Bridge from MAIN-world YouTube/Bilibili silent hook -> Background SW
+    // Bridge from MAIN-world hooks (L1 YouTube/Bilibili + L3-VOD MSE Audio Tap) -> Background SW
     const onWindowMessage = (ev: MessageEvent): void => {
       if (ev.source !== window) return;
       const data = ev.data as Record<string, unknown> | null;
-      if (!data || data.source !== 'omnisub-main-hook') return;
+      if (!data) return;
+
+      if (data.source === 'omnisub-mse-hook' && data.type === 'MSE_AUDIO_SEGMENT') {
+        if (typeof data.dataBase64 === 'string' && typeof data.mimeType === 'string') {
+          postToBg({
+            type: 'MSE_AUDIO_SEGMENT',
+            mimeType: data.mimeType,
+            startMs: Number(data.startMs) || 0,
+            endMs: Number(data.endMs) || 0,
+            isInit: Boolean(data.isInit),
+            dataBase64: data.dataBase64
+          });
+        }
+        return;
+      }
+
+      if (data.source !== 'omnisub-main-hook') return;
 
       if (
         data.type === 'L1_TRACKS_DISCOVERED' &&
@@ -293,9 +344,113 @@ export default defineContentScript({
             const prevLive = isLiveCapturing;
             isLiveCapturing = msg.session.isCapturingAudio;
             activeMode = msg.session.mode;
+            if (!isLiveCapturing && timeShift.isActive()) {
+              timeShift.stop();
+              overlay.setStatusPill(null, false);
+            }
             if (prevLive !== isLiveCapturing && !currentVideoSnap?.video) {
               syncMountState();
             }
+            break;
+          }
+
+          case 'BUFFER_LOCK_STATE': {
+            const video = currentVideoSnap?.video;
+            if (!msg.active || !video || !video.isConnected || isLiveCapturing) {
+              releaseBufferLock(false);
+              break;
+            }
+            const progressLabel = msg.totalCues > 0
+              ? `${msg.label ?? '熟肉缓冲中'} ${msg.readyCues}/${msg.totalCues} 句 · 点击跳过`
+              : `${msg.label ?? '熟肉缓冲中'}... · 点击跳过`;
+            overlay.setStatusPill(progressLabel, true);
+
+            if (!video.paused && !pausedByBufferLock) {
+              pausedByBufferLock = true;
+              video.pause();
+            }
+            if (bufferLockSafetyTimer) clearTimeout(bufferLockSafetyTimer);
+            bufferLockSafetyTimer = setTimeout(() => {
+              releaseBufferLock(true);
+            }, Math.max(1500, Math.min(12_000, msg.timeoutMs ?? 4500)));
+            break;
+          }
+
+          case 'SET_MSE_TAP_ENABLED':
+            try {
+              window.postMessage(
+                {
+                  source: 'omnisub-content-bridge',
+                  type: 'SET_MSE_TAP_ENABLED',
+                  enabled: msg.enabled
+                },
+                '*'
+              );
+            } catch {
+              // ignore
+            }
+            break;
+
+          case 'CONFIGURE_LIVE_TIMESHIFT': {
+            if (!msg.enabled) {
+              timeShift.stop();
+              overlay.setStatusPill(null, false);
+              postToBg({ type: 'LIVE_TIMESHIFT_STATUS', active: false, delaySec: 0 });
+              break;
+            }
+            const video = currentVideoSnap?.video;
+            if (!video || !video.isConnected) {
+              postToBg({
+                type: 'LIVE_TIMESHIFT_STATUS',
+                active: false,
+                delaySec: 0,
+                reason: '未找到视频元素，已使用实时模式'
+              });
+              break;
+            }
+            let lastTimeShiftCueId: string | null = null;
+            let lastTimeShiftCueRev = -1;
+            void timeShift
+              .start(video, {
+                delaySec: msg.delaySec,
+                captureStartedAtMs: msg.captureStartedAtMs,
+                onWarmupProgress: (remSec) => {
+                  overlay.setStatusPill(
+                    `直播熟肉时移缓冲中 · 剩余 ${remSec.toFixed(1)}s`,
+                    false
+                  );
+                },
+                onDelayedClock: (displayClockMs) => {
+                  overlay.setStatusPill(null, false);
+                  const cue = timeline.findActiveCueAt(displayClockMs) ?? null;
+                  const cueId = cue?.id ?? null;
+                  const cueRev = cue?.revision ?? -1;
+                  if (cueId !== lastTimeShiftCueId || cueRev !== lastTimeShiftCueRev) {
+                    lastTimeShiftCueId = cueId;
+                    lastTimeShiftCueRev = cueRev;
+                    overlay.renderCue(cue);
+                    docPip.renderCue(cue);
+                  }
+                },
+                onFallback: (reason) => {
+                  overlay.setStatusPill(null, false);
+                  postToBg({
+                    type: 'LIVE_TIMESHIFT_STATUS',
+                    active: false,
+                    delaySec: 0,
+                    reason
+                  });
+                }
+              })
+              .then((started) => {
+                if (started) {
+                  postToBg({
+                    type: 'LIVE_TIMESHIFT_STATUS',
+                    active: true,
+                    delaySec: msg.delaySec
+                  });
+                }
+              });
             break;
           }
 
@@ -313,6 +468,8 @@ export default defineContentScript({
             timeline.upsert(msg.cue);
             latestLiveCue = msg.cue;
             if (isLiveCapturing) {
+              // When Live Time-Shift is active, VideoTimeShiftEngine's delayed clock renders finalized cues!
+              if (timeShift.isActive()) break;
               if (currentVideoSnap?.video && currentVideoSnap.video.isConnected) {
                 overlay.mount(currentVideoSnap.video);
               } else if (window === window.top) {
@@ -416,6 +573,8 @@ export default defineContentScript({
     tracker.start();
 
     window.addEventListener('beforeunload', () => {
+      releaseBufferLock(false);
+      timeShift.stop();
       window.removeEventListener('message', onWindowMessage);
       videoTimeCleanup?.();
       tracker.stop();

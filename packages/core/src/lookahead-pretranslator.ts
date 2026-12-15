@@ -50,6 +50,15 @@ export interface LookaheadConfig {
   maxBackgroundPrefetchCues?: number;
 }
 
+export interface BufferLockStatus {
+  /** True when every cue inside [playbackTimeMs - 1s, playbackTimeMs + leadSec] is translated */
+  ready: boolean;
+  translatedInLead: number;
+  totalInLead: number;
+  /** Contiguous translated lead ahead of playbackTimeMs (seconds) */
+  bufferedAheadSec: number;
+}
+
 export interface LookaheadPretranslatorDeps {
   provider: TranslationRunner;
   timelineStore: TimelineStore;
@@ -78,7 +87,7 @@ function guessInitialTargetLang(sourceLang: LangCode, policy: BilingualPolicy): 
 }
 
 /**
- * Three-Tier Zero-Wait Look-ahead Pre-Translation Engine for L1/L2 native subtitle tracks:
+ * Three-Tier Zero-Wait Look-ahead Pre-Translation Engine for L1/L2 native tracks & L3-VOD look-ahead:
  * - Hydration: Bulk-reads L0 memory + L1 persistent IndexedDB cache on track load (0ms replay!).
  * - Tier 0 (Urgent `[t-3s, t+12s]`): Streams immediate on-screen lines first (~250ms TTFT on cold seek).
  * - Tier 1 (Lookahead `[t+12s, t+lookaheadSec]`): Packs 6-8 consecutive cues per SSE batch request
@@ -97,6 +106,7 @@ export class LookaheadPretranslator {
 
   private trackId: string | null = null;
   private seeds: TrackCueSeed[] = [];
+  private seedIdSet = new Set<string>();
   private translatedIds = new Set<string>();
   private translatedTexts = new Map<string, string>();
   private failedIds = new Set<string>();
@@ -135,6 +145,53 @@ export class LookaheadPretranslator {
   }
 
   /**
+   * Computes whether the upcoming `leadSec` window ahead of `playbackTimeMs` is 100% translated
+   * (used by Subbed-Sync Buffer Lock to pause briefly on uncached start/seek and auto-resume).
+   */
+  getBufferStatus(playbackTimeMs: number, leadSec: number): BufferLockStatus {
+    if (!this.hasTrack()) {
+      return { ready: true, translatedInLead: 0, totalInLead: 0, bufferedAheadSec: 0 };
+    }
+    const leadStart = Math.max(0, playbackTimeMs - 1000);
+    const leadEnd = playbackTimeMs + Math.max(2, leadSec) * 1000;
+
+    let totalInLead = 0;
+    let translatedInLead = 0;
+    let contiguousReadyEndMs = playbackTimeMs;
+    let hitUntranslated = false;
+
+    for (const seed of this.seeds) {
+      const cueEnd = seed.endMs ?? seed.startMs + 3500;
+      if (cueEnd < leadStart) continue;
+
+      const isDone = this.translatedIds.has(seed.id);
+      if (seed.startMs <= leadEnd) {
+        totalInLead += 1;
+        if (isDone) translatedInLead += 1;
+      }
+
+      if (!hitUntranslated && cueEnd >= playbackTimeMs) {
+        if (isDone) {
+          contiguousReadyEndMs = Math.max(contiguousReadyEndMs, cueEnd);
+        } else {
+          hitUntranslated = true;
+        }
+      }
+    }
+
+    const bufferedAheadSec = Math.max(
+      0,
+      Math.round((contiguousReadyEndMs - playbackTimeMs) / 1000)
+    );
+    return {
+      ready: !this.hydrating && (totalInLead === 0 || translatedInLead >= totalInLead),
+      translatedInLead,
+      totalInLead,
+      bufferedAheadSec
+    };
+  }
+
+  /**
    * Loads a full parsed subtitle track, hydrates cached translations from L0+L1 persistent cache
    * in ONE bulk read, syncs the timeline, and kicks off 3-tier look-ahead pre-translation.
    */
@@ -148,6 +205,7 @@ export class LookaheadPretranslator {
     this.translatedTexts.clear();
     this.failedIds.clear();
     this.revisionCounter.clear();
+    this.seedIdSet.clear();
     this.languageRouter.reset();
     this.breaker.reset();
 
@@ -155,6 +213,7 @@ export class LookaheadPretranslator {
       .filter((s) => s.sourceText.trim().length > 0)
       .map((s) => ({ ...s, sourceText: s.sourceText.trim() }))
       .sort((a, b) => a.startMs - b.startMs);
+    for (const s of this.seeds) this.seedIdSet.add(s.id);
 
     this.timeline.clear();
 
@@ -210,6 +269,85 @@ export class LookaheadPretranslator {
     this.deps.onProgress?.(this.translatedIds.size, this.seeds.length);
 
     // Bulk-hydrate L1 persistent cache (IndexedDB) before hitting local LLM!
+    void this.hydrateFromPersistentCacheAndSchedule(gen);
+  }
+
+  /**
+   * Incrementally appends newly transcribed future VOD audio cues into an active track
+   * (used by L3-VOD Audio Look-Ahead) without disturbing already-translated cues!
+   */
+  appendSeeds(trackId: string, incoming: TrackCueSeed[], currentTimeMs?: number): void {
+    const cleanIncoming = incoming
+      .filter((s) => s.sourceText.trim().length > 0)
+      .map((s) => ({ ...s, sourceText: s.sourceText.trim() }));
+    if (cleanIncoming.length === 0) return;
+
+    if (this.trackId !== trackId) {
+      this.loadTrack(trackId, cleanIncoming, currentTimeMs ?? this.currentTimeMs);
+      return;
+    }
+
+    if (currentTimeMs !== undefined) {
+      this.currentTimeMs = Math.max(0, currentTimeMs);
+    }
+
+    const added: TrackCueSeed[] = [];
+    for (const seed of cleanIncoming) {
+      if (this.seedIdSet.has(seed.id)) continue;
+      this.seedIdSet.add(seed.id);
+      this.seeds.push(seed);
+      added.push(seed);
+    }
+    if (added.length === 0) return;
+
+    this.seeds.sort((a, b) => a.startMs - b.startMs);
+
+    for (const seed of added) {
+      const targetLang = guessInitialTargetLang(seed.sourceLang, this.config.bilingualPolicy);
+      const cacheKey = buildTranslationCacheKey({
+        modelId: this.provider.id,
+        targetLang,
+        glossaryHash: this.glossaryHash,
+        sourceText: seed.sourceText
+      });
+      const memHit =
+        this.cache.getSync(cacheKey) ?? this.timeline.getCachedTranslation(cacheKey);
+      const cue: SubtitleCue = memHit
+        ? {
+            id: seed.id,
+            revision: this.nextRevision(seed.id),
+            stage: 'final',
+            startMs: seed.startMs,
+            endMs: seed.endMs,
+            sourceLang: seed.sourceLang,
+            targetLang,
+            sourceText: seed.sourceText,
+            translatedText: memHit,
+            sourceType: seed.sourceType,
+            latencyMs: 0
+          }
+        : {
+            id: seed.id,
+            revision: this.nextRevision(seed.id),
+            stage: 'interim',
+            startMs: seed.startMs,
+            endMs: seed.endMs,
+            sourceLang: seed.sourceLang,
+            targetLang,
+            sourceText: seed.sourceText,
+            sourceType: seed.sourceType
+          };
+
+      if (memHit) {
+        this.translatedIds.add(seed.id);
+        this.translatedTexts.set(seed.id, memHit);
+      }
+      this.timeline.upsert(cue);
+      this.deps.onCueReady(cue);
+    }
+
+    this.deps.onProgress?.(this.translatedIds.size, this.seeds.length);
+    const gen = this.generation;
     void this.hydrateFromPersistentCacheAndSchedule(gen);
   }
 
@@ -359,6 +497,7 @@ export class LookaheadPretranslator {
     this.hydrating = false;
     this.trackId = null;
     this.seeds = [];
+    this.seedIdSet.clear();
     this.translatedIds.clear();
     this.translatedTexts.clear();
     this.failedIds.clear();

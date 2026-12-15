@@ -365,3 +365,178 @@ export function isSniffableSubtitleRequest(url: string, contentType?: string): '
   }
   return null;
 }
+
+export interface HlsMasterMediaChoice {
+  isMaster: boolean;
+  /** Dedicated audio-only media playlist URI if present (minimal bandwidth!) */
+  audioPlaylistUrl?: string;
+  /** Lowest-bandwidth video+audio variant URI (10x less bandwidth than 1080p, identical audio!) */
+  lowestVariantUrl?: string;
+}
+
+/**
+ * Inspects an HLS master playlist (`#EXT-X-STREAM-INF`) and returns either the dedicated
+ * audio-only playlist (`TYPE=AUDIO`) or the lowest-bandwidth stream variant for fast L3-VOD audio prefetch.
+ */
+export function parseHlsMasterMediaStream(
+  m3u8Text: string,
+  masterUrl: string
+): HlsMasterMediaChoice {
+  const lines = m3u8Text.split(/\r?\n/).map((l) => l.trim());
+  const isMaster = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF:'));
+  if (!isMaster) {
+    return { isMaster: false };
+  }
+
+  let audioPlaylistUrl: string | undefined;
+  let fallbackAudioUrl: string | undefined;
+
+  for (const line of lines) {
+    if (!line.startsWith('#EXT-X-MEDIA:') || !/TYPE=AUDIO/i.test(line)) continue;
+    const uriMatch = /\bURI="([^"]+)"/i.exec(line);
+    if (!uriMatch?.[1]) continue;
+    try {
+      const resolved = new URL(uriMatch[1], masterUrl).toString();
+      if (/DEFAULT=YES/i.test(line)) {
+        audioPlaylistUrl = resolved;
+        break;
+      }
+      if (!fallbackAudioUrl) fallbackAudioUrl = resolved;
+    } catch {
+      // ignore malformed URI
+    }
+  }
+  if (!audioPlaylistUrl) audioPlaylistUrl = fallbackAudioUrl;
+
+  let lowestBw = Number.POSITIVE_INFINITY;
+  let lowestVariantUrl: string | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+    const bwMatch = /\bBANDWIDTH=(\d+)/i.exec(line);
+    const bw = bwMatch ? Number(bwMatch[1]) : 1_000_000;
+    // Find next non-empty, non-comment URI line
+    let nextUri = '';
+    for (let j = i + 1; j < lines.length; j++) {
+      const cand = lines[j]!;
+      if (!cand || cand.startsWith('#')) continue;
+      nextUri = cand;
+      break;
+    }
+    if (!nextUri) continue;
+    try {
+      const resolved = new URL(nextUri, masterUrl).toString();
+      if (bw < lowestBw) {
+        lowestBw = bw;
+        lowestVariantUrl = resolved;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { isMaster: true, audioPlaylistUrl, lowestVariantUrl };
+}
+
+export interface HlsMediaSegment {
+  index: number;
+  url: string;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
+export interface HlsMediaPlaylistInfo {
+  isVod: boolean;
+  totalDurationMs: number;
+  initSegmentUrl?: string;
+  segments: HlsMediaSegment[];
+}
+
+/**
+ * Parses an HLS media playlist (.m3u8) into chronological audio/video segments with exact
+ * `#EXTINF` timeline timestamps and optional `#EXT-X-MAP` fMP4 initialization segment.
+ */
+export function parseHlsMediaPlaylistSegments(
+  m3u8Text: string,
+  playlistUrl: string
+): HlsMediaPlaylistInfo {
+  const lines = m3u8Text.split(/\r?\n/).map((l) => l.trim());
+  const isVod =
+    lines.some((l) => l === '#EXT-X-ENDLIST') ||
+    lines.some((l) => /^#EXT-X-PLAYLIST-TYPE:VOD/i.test(l));
+
+  let initSegmentUrl: string | undefined;
+  let pendingDurationMs = 0;
+  let cursorMs = 0;
+  const segments: HlsMediaSegment[] = [];
+
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const uriMatch = /\bURI="([^"]+)"/i.exec(line);
+      if (uriMatch?.[1]) {
+        try {
+          initSegmentUrl = new URL(uriMatch[1], playlistUrl).toString();
+        } catch {
+          // ignore
+        }
+      }
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const numMatch = /^#EXTINF:\s*([\d.]+)/i.exec(line);
+      pendingDurationMs = numMatch ? Math.round(Number(numMatch[1]) * 1000) : 4000;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    // Skip subtitle segments inside subtitle-only playlists
+    if (/\.(?:vtt|webvtt|srt)(?:$|[?#])/i.test(line)) {
+      pendingDurationMs = 0;
+      continue;
+    }
+
+    const durMs = pendingDurationMs > 0 ? pendingDurationMs : 4000;
+    pendingDurationMs = 0;
+    try {
+      const resolved = new URL(line, playlistUrl).toString();
+      const startMs = cursorMs;
+      const endMs = startMs + durMs;
+      segments.push({
+        index: segments.length,
+        url: resolved,
+        startMs,
+        endMs,
+        durationMs: durMs
+      });
+      cursorMs = endMs;
+    } catch {
+      // skip invalid URI
+    }
+  }
+
+  return {
+    isVod,
+    totalDurationMs: cursorMs,
+    initSegmentUrl,
+    segments
+  };
+}
+
+/**
+ * Decides whether a read-only `chrome.webRequest.onCompleted` request looks like an HLS media
+ * playlist (.m3u8) usable for L3-VOD Audio Look-Ahead pre-subbing (excluding subtitle playlists).
+ */
+export function isSniffableMediaPlaylistRequest(url: string, contentType?: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\//i.test(url)) return false;
+  if (isSniffableSubtitleRequest(url, contentType) !== null) return false;
+
+  const ct = (contentType ?? '').toLowerCase();
+  if (ct.includes('mpegurl') || ct.includes('vnd.apple.mpegurl')) {
+    return true;
+  }
+  return /\.m3u8(?:$|[?#])/i.test(url);
+}

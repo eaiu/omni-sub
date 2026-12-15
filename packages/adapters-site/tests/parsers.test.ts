@@ -200,4 +200,82 @@ video/1080p.m3u8`;
       name: 'English'
     });
   });
+
+  it('selects audio-only or lowest-bandwidth HLS media playlists and parses VOD segments with timestamps', async () => {
+    const {
+      isSniffableMediaPlaylistRequest,
+      parseHlsMasterMediaStream,
+      parseHlsMediaPlaylistSegments
+    } = await import('../src/index.js');
+
+    // Case A: Master with dedicated TYPE=AUDIO rendition
+    const masterWithAudio = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",DEFAULT=YES,URI="audio/en_128k.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,AUDIO="audio"
+video/1080p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="audio"
+video/360p.m3u8`;
+
+    const choiceA = parseHlsMasterMediaStream(masterWithAudio, 'https://cdn.example.com/vod/master.m3u8');
+    expect(choiceA.isMaster).toBe(true);
+    expect(choiceA.audioPlaylistUrl).toBe('https://cdn.example.com/vod/audio/en_128k.m3u8');
+    expect(choiceA.lowestVariantUrl).toBe('https://cdn.example.com/vod/video/360p.m3u8');
+
+    // Case B: Muxed Kick-style VOD master (no separate audio track -> picks lowest bitrate 360p!)
+    const kickMaster = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080
+1080p60/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=640x360
+360p30/playlist.m3u8`;
+
+    const choiceB = parseHlsMasterMediaStream(kickMaster, 'https://stream.kick.com/vod/master.m3u8');
+    expect(choiceB.isMaster).toBe(true);
+    expect(choiceB.audioPlaylistUrl).toBeUndefined();
+    expect(choiceB.lowestVariantUrl).toBe('https://stream.kick.com/vod/360p30/playlist.m3u8');
+
+    // Case C: Media playlist with #EXT-X-MAP + #EXT-X-ENDLIST -> VOD with cumulative timestamps
+    const vodMedia = `#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.000,
+seg_000.m4s
+#EXTINF:5.500,
+seg_001.m4s
+#EXT-X-ENDLIST`;
+
+    const parsedVod = parseHlsMediaPlaylistSegments(vodMedia, 'https://cdn.example.com/vod/360p/index.m3u8');
+    expect(parsedVod.isVod).toBe(true);
+    expect(parsedVod.initSegmentUrl).toBe('https://cdn.example.com/vod/360p/init.mp4');
+    expect(parsedVod.totalDurationMs).toBe(9500);
+    expect(parsedVod.segments).toEqual([
+      {
+        index: 0,
+        url: 'https://cdn.example.com/vod/360p/seg_000.m4s',
+        startMs: 0,
+        endMs: 4000,
+        durationMs: 4000
+      },
+      {
+        index: 1,
+        url: 'https://cdn.example.com/vod/360p/seg_001.m4s',
+        startMs: 4000,
+        endMs: 9500,
+        durationMs: 5500
+      }
+    ]);
+
+    // Live playlist without #EXT-X-ENDLIST -> isVod: false
+    const liveMedia = `#EXTM3U
+#EXTINF:2.0,
+live_001.ts`;
+    expect(parseHlsMediaPlaylistSegments(liveMedia, 'https://live.example.com/index.m3u8').isVod).toBe(false);
+
+    // Media playlist sniffer accepts media .m3u8 and rejects subtitle .m3u8 & localhost
+    expect(isSniffableMediaPlaylistRequest('https://stream.kick.com/vod/master.m3u8')).toBe(true);
+    expect(
+      isSniffableMediaPlaylistRequest('https://cdn.example.com/manifest', 'application/vnd.apple.mpegurl')
+    ).toBe(true);
+    expect(isSniffableMediaPlaylistRequest('https://cdn.example.com/subtitles/en.m3u8')).toBe(false);
+    expect(isSniffableMediaPlaylistRequest('http://127.0.0.1:8000/test.m3u8')).toBe(false);
+  });
 });

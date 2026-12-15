@@ -80,10 +80,48 @@ const OVERLAY_STYLES = `
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.1); }
 }
+
+.omni-status-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 500;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
+
+.omni-status-pill.clickable {
+  cursor: pointer;
+}
+
+.omni-status-pill.clickable:hover {
+  border-color: rgba(56, 189, 248, 0.9);
+  background: rgba(14, 116, 144, 0.85);
+}
+
+.omni-status-pill.hidden {
+  display: none;
+}
+
+.omni-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
 `;
 
 export interface PopoverOverlayCallbacks {
   onPositionYChange?: (percent: number) => void;
+  onSkipStatus?: () => void;
 }
 
 /**
@@ -95,6 +133,7 @@ export interface PopoverOverlayCallbacks {
 export class PopoverSubtitleOverlay {
   private host: HTMLDivElement | null = null;
   private shadow: ShadowRoot | null = null;
+  private statusPillEl: HTMLDivElement | null = null;
   private boxEl: HTMLDivElement | null = null;
   private primaryLineEl: HTMLDivElement | null = null;
   private secondaryLineEl: HTMLDivElement | null = null;
@@ -105,6 +144,8 @@ export class PopoverSubtitleOverlay {
   private nativeFallbackTrack: TextTrack | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private currentCue: SubtitleCue | null = null;
+  private statusText: string | null = null;
+  private statusClickable = false;
   private displayMode: DisplayMode = 'bilingual';
   private styleConfig: OverlayStyleConfig;
   private wasPausedByHover = false;
@@ -137,6 +178,7 @@ export class PopoverSubtitleOverlay {
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
 
     this.reposition();
+    this.renderStatusPill();
     if (this.currentCue) {
       this.renderCue(this.currentCue);
     }
@@ -161,9 +203,33 @@ export class PopoverSubtitleOverlay {
     document.addEventListener('fullscreenchange', this.onFullscreenChange);
 
     this.reposition();
+    this.renderStatusPill();
     if (this.currentCue) {
       this.renderCue(this.currentCue);
     }
+  }
+
+  setStatusPill(text: string | null, clickable = false): void {
+    this.statusText = text;
+    this.statusClickable = clickable;
+    this.renderStatusPill();
+  }
+
+  private renderStatusPill(): void {
+    if (!this.statusPillEl) return;
+    if (!this.statusText) {
+      this.statusPillEl.classList.add('hidden');
+      this.statusPillEl.classList.remove('clickable');
+      this.statusPillEl.textContent = '';
+      return;
+    }
+    this.statusPillEl.classList.remove('hidden');
+    this.statusPillEl.classList.toggle('clickable', this.statusClickable);
+    this.statusPillEl.textContent = this.statusText;
+    if (this.host?.isConnected) {
+      this.safeShowPopover(this.host);
+    }
+    this.reposition();
   }
 
   private createHostDom(): void {
@@ -176,6 +242,17 @@ export class PopoverSubtitleOverlay {
     const shadow = host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
     style.textContent = OVERLAY_STYLES;
+
+    const stack = document.createElement('div');
+    stack.className = 'omni-stack';
+
+    const statusPill = document.createElement('div');
+    statusPill.className = 'omni-status-pill hidden';
+    statusPill.addEventListener('click', () => {
+      if (this.statusClickable) {
+        this.callbacks.onSkipStatus?.();
+      }
+    });
 
     const box = document.createElement('div');
     box.className = 'omni-box hidden';
@@ -195,10 +272,12 @@ export class PopoverSubtitleOverlay {
 
     line2Wrap.append(dot, line2);
     box.append(line1, line2Wrap);
-    shadow.append(style, box);
+    stack.append(statusPill, box);
+    shadow.append(style, stack);
 
     this.host = host;
     this.shadow = shadow;
+    this.statusPillEl = statusPill;
     this.boxEl = box;
     this.primaryLineEl = line1;
     this.secondaryLineEl = line2;
@@ -223,6 +302,7 @@ export class PopoverSubtitleOverlay {
     }
     this.host = null;
     this.shadow = null;
+    this.statusPillEl = null;
     this.boxEl = null;
     this.primaryLineEl = null;
     this.secondaryLineEl = null;

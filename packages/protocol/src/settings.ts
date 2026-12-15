@@ -64,8 +64,25 @@ export interface QualityMtSlotConfig {
   enableStreaming: boolean;
 }
 
+export interface SubbedSyncConfig {
+  /** Briefly pause on uncached L1/L2/L3-VOD start or seek until lead cues are translated */
+  enableBufferLock: boolean;
+  /** Seconds ahead required before auto-resuming from buffer lock (default: 8s) */
+  bufferLockLeadSec: number;
+  /** Max ms buffer lock may pause playback before auto-releasing (safety guard, default: 4500ms) */
+  bufferLockTimeoutMs: number;
+  /** Enable audio look-ahead pre-subbing for captionless VODs (HLS m3u8 + MSE DASH tap) */
+  enableVodAudioLookahead: boolean;
+  /** Seconds of future VOD audio to decode, transcribe & translate ahead of playback (default: 45s) */
+  vodAudioLookaheadSec: number;
+  /** Enable optional synchronized audio+video time-shift on live streams (default: false) */
+  enableLiveTimeShift: boolean;
+  /** Live stream time-shift delay in seconds (5-12s, default: 7s) */
+  liveTimeShiftSec: number;
+}
+
 export interface OmniSubSettings {
-  version: 2;
+  version: 3;
   endpoint: EndpointConfig;
   asr: AsrSlotConfig;
   fastTrack: FastTrackSlotConfig;
@@ -91,6 +108,8 @@ export interface OmniSubSettings {
   enableBackgroundPrefetch: boolean;
   /** Send a 1-token silent warmup when a video loads so the local model stays hot in memory */
   enableModelWarmup: boolean;
+  /** Raw-to-subbed synchronization controls (buffer lock, VOD audio look-ahead, live time-shift) */
+  subbedSync: SubbedSyncConfig;
   /** Idle minutes before automatically releasing audio capture */
   idleReleaseMinutes: number;
 }
@@ -112,7 +131,7 @@ export const DEFAULT_CUSTOM_PROMPT_TEMPLATE = [
 ].join('\n');
 
 export const DEFAULT_SETTINGS: OmniSubSettings = {
-  version: 2,
+  version: 3,
   endpoint: {
     baseUrl: 'http://127.0.0.1:8000',
     apiKey: '',
@@ -167,5 +186,14 @@ export const DEFAULT_SETTINGS: OmniSubSettings = {
   batchSize: 6,
   enableBackgroundPrefetch: true,
   enableModelWarmup: true,
+  subbedSync: {
+    enableBufferLock: true,
+    bufferLockLeadSec: 8,
+    bufferLockTimeoutMs: 4500,
+    enableVodAudioLookahead: true,
+    vodAudioLookaheadSec: 45,
+    enableLiveTimeShift: false,
+    liveTimeShiftSec: 7
+  },
   idleReleaseMinutes: 10
 };

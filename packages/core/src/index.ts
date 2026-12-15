@@ -7,4 +7,5 @@ export * from './batch-protocol.js';
 export * from './timeline-store.js';
 export * from './dual-track-scheduler.js';
 export * from './lookahead-pretranslator.js';
+export * from './vod-audio-lookahead.js';
 export * from './benchmark-runner.js';

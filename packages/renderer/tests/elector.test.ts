@@ -34,3 +34,46 @@ describe('electPrimaryCandidate', () => {
     expect(electPrimaryCandidate([bg, fs])?.videoId).toBe('fs');
   });
 });
+
+describe('computeDelayedPlaybackClockMs', () => {
+  it('tracks live time-shift warmup countdown and shifts playback clock by exact delaySec', async () => {
+    const { computeDelayedPlaybackClockMs } = await import('../src/index.js');
+    const captureStart = 1_700_000_000_000;
+
+    // 2.5s elapsed with 7s delay -> still warming up with 4.5s remaining
+    const warming = computeDelayedPlaybackClockMs(captureStart + 2500, captureStart, 7);
+    expect(warming).toEqual({
+      elapsedMs: 2500,
+      displayClockMs: 0,
+      warmupRemainingMs: 4500,
+      ready: false
+    });
+
+    // Exactly 7.0s elapsed -> ready at displayClockMs = 0
+    const boundary = computeDelayedPlaybackClockMs(captureStart + 7000, captureStart, 7);
+    expect(boundary).toEqual({
+      elapsedMs: 7000,
+      displayClockMs: 0,
+      warmupRemainingMs: 0,
+      ready: true
+    });
+
+    // 10.25s elapsed with 7s delay -> delayed audio/video/subtitle clock is exactly 3250ms
+    const synced = computeDelayedPlaybackClockMs(captureStart + 10_250, captureStart, 7);
+    expect(synced).toEqual({
+      elapsedMs: 10_250,
+      displayClockMs: 3250,
+      warmupRemainingMs: 0,
+      ready: true
+    });
+
+    // Zero delay -> ready immediately at elapsedMs
+    const zeroDelay = computeDelayedPlaybackClockMs(captureStart + 1200, captureStart, 0);
+    expect(zeroDelay).toEqual({
+      elapsedMs: 1200,
+      displayClockMs: 1200,
+      warmupRemainingMs: 0,
+      ready: true
+    });
+  });
+});

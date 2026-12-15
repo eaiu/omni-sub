@@ -8,16 +8,29 @@ import {
   LookaheadPretranslator,
   TimelineStore,
   TwoTierTranslationCache,
+  VodAudioLookaheadScheduler,
   type PersistentCacheRecord,
   type TranslationCacheBackingStore
 } from '@omni-sub/core';
-import { parseYouTubeJson3 } from '@omni-sub/adapters-site';
+import {
+  parseHlsMasterMediaStream,
+  parseHlsMediaPlaylistSegments,
+  parseYouTubeJson3
+} from '@omni-sub/adapters-site';
 import {
   fetchOmlxModels,
   healthCheckOmlx,
   OmlxOpenAiCompatProvider
 } from '@omni-sub/providers-mt';
-import { OmlxChunkedHttpProvider, OmlxRealtimeWsProvider } from '@omni-sub/providers-asr';
+import {
+  concatBinaryChunks,
+  encodePcm16ToWav,
+  extractAdtsFromMpegTs,
+  OmlxChunkedHttpProvider,
+  OmlxRealtimeWsProvider,
+  transcribeWavSegmentOmlx
+} from '@omni-sub/providers-asr';
+import { computeDelayedPlaybackClockMs } from '@omni-sub/renderer';
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -79,6 +92,8 @@ interface MockServerState {
   wsBinaryFrames: number;
   ttftDelayMs: number;
   lineDelayMs: number;
+  vodSegmentDelayMs: number;
+  vodSegmentsFetched: number[];
   transientChat503Remaining: number;
   transientStt503Remaining: number;
   dropBatchIndices: Set<number>;
@@ -86,6 +101,45 @@ interface MockServerState {
   sttScript: string[];
   wsScriptsByConnection: string[][];
   dropFirstWsAfterDeltas: number;
+}
+
+function buildSyntheticMuxedTs(segIdx: number): Uint8Array {
+  const buildPkt = (pid: number, pusi: boolean, payload: Uint8Array): Uint8Array => {
+    const pkt = new Uint8Array(188);
+    pkt[0] = 0x47;
+    pkt[1] = (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1f);
+    pkt[2] = pid & 0xff;
+    const padLen = 184 - payload.length;
+    if (padLen > 0) {
+      pkt[3] = 0x30;
+      pkt[4] = padLen - 1;
+      if (padLen > 1) {
+        pkt[5] = 0x00;
+        pkt.fill(0xff, 6, 4 + padLen);
+      }
+      pkt.set(payload, 4 + padLen);
+    } else {
+      pkt[3] = 0x10;
+      pkt.set(payload.subarray(0, 184), 4);
+    }
+    return pkt;
+  };
+  const pat = new Uint8Array([
+    0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0, 0, 0
+  ]);
+  const pmt = new Uint8Array([
+    0x00, 0x02, 0xb0, 0x17, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x02, 0xf0, 0x00, 0x1b, 0xe1,
+    0x02, 0xf0, 0x00, 0x0f, 0xe1, 0x01, 0xf0, 0x00, 0, 0, 0, 0
+  ]);
+  const adts = new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc, segIdx & 0xff, 0x55]);
+  const pes = concatBinaryChunks(
+    new Uint8Array([0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x00, 0x00]),
+    adts
+  );
+  return concatBinaryChunks(
+    concatBinaryChunks(buildPkt(0x0000, true, pat), buildPkt(0x0100, true, pmt)),
+    buildPkt(0x0101, true, pes)
+  );
 }
 
 class MockOmlxServer {
@@ -111,6 +165,8 @@ class MockOmlxServer {
       wsBinaryFrames: 0,
       ttftDelayMs: 6,
       lineDelayMs: 3,
+      vodSegmentDelayMs: 5,
+      vodSegmentsFetched: [],
       transientChat503Remaining: 0,
       transientStt503Remaining: 0,
       dropBatchIndices: new Set<number>(),
@@ -159,6 +215,48 @@ class MockOmlxServer {
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = req.url ?? '/';
 
+    if (req.method === 'GET' && url === '/vod/master.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end(
+        [
+          '#EXTM3U',
+          '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080',
+          '1080p.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=420000,RESOLUTION=640x360',
+          '360p.m3u8'
+        ].join('\n')
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/vod/360p.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXT-X-PLAYLIST-TYPE:VOD'];
+      for (let i = 0; i < 6; i++) {
+        lines.push('#EXTINF:4.000,', `seg_${i}.ts`);
+      }
+      lines.push('#EXT-X-ENDLIST');
+      res.end(lines.join('\n'));
+      return;
+    }
+
+    const vodSegMatch = /^\/vod\/seg_(\d+)\.ts$/.exec(url);
+    if (req.method === 'GET' && vodSegMatch) {
+      const idx = Number(vodSegMatch[1]);
+      let aborted = false;
+      req.on('close', () => {
+        aborted = true;
+      });
+      if (this.state.vodSegmentDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, this.state.vodSegmentDelayMs));
+      }
+      if (aborted || res.writableEnded) return;
+      this.state.vodSegmentsFetched.push(idx);
+      res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+      res.end(Buffer.from(buildSyntheticMuxedTs(idx)));
+      return;
+    }
+
     if (req.method === 'GET' && url === '/v1/models') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -194,6 +292,23 @@ class MockOmlxServer {
       }
 
       const bodyStr = rawBuf.toString('latin1');
+      if (bodyStr.includes('verbose_json')) {
+        const vodMatch = /filename="vod-seg-(\d+)\.wav"/i.exec(bodyStr);
+        const segIdx = vodMatch ? Number(vodMatch[1]) : 0;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            language: 'en',
+            text: `Segment ${segIdx} part A. Segment ${segIdx} part B.`,
+            segments: [
+              { start: 0.0, end: 1.9, text: `Segment ${segIdx} part A.` },
+              { start: 2.0, end: 3.9, text: `Segment ${segIdx} part B.` }
+            ]
+          })
+        );
+        return;
+      }
+
       const chunkMatch = /filename="omlx-http-(\d+)\.wav"/i.exec(bodyStr);
       const chunkIdx = chunkMatch ? Number(chunkMatch[1]) - 1 : -1;
       const nextText =
@@ -888,5 +1003,182 @@ describe('End-to-End OmniSub Pipeline against Real Local Mock oMLX (HTTP + SSE +
     // 120 cues translated in <= 22 packed HTTP requests (>5.4x compression vs 120 single calls!)
     expect(server.state.chatCalls).toBeLessThanOrEqual(22);
     expect(cache.getStatsSync().hitCount).toBeGreaterThanOrEqual(25);
+  });
+
+  it('8. runs L3-VOD HLS audio look-ahead (master -> 360p -> MPEG-TS demux -> verbose_json ASR -> Buffer Lock -> seek preemption)', async () => {
+    server.state.vodSegmentDelayMs = 8;
+    server.state.ttftDelayMs = 4;
+    server.state.lineDelayMs = 2;
+
+    // Step 1: Fetch HLS master & auto-select lowest bitrate variant (360p)
+    const masterUrl = `${server.baseUrl}/vod/master.m3u8`;
+    const masterRes = await fetch(masterUrl);
+    const masterChoice = parseHlsMasterMediaStream(await masterRes.text(), masterUrl);
+    expect(masterChoice.isMaster).toBe(true);
+    expect(masterChoice.lowestVariantUrl).toBe(`${server.baseUrl}/vod/360p.m3u8`);
+
+    // Step 2: Parse media playlist into chronological VOD segments
+    const mediaRes = await fetch(masterChoice.lowestVariantUrl!);
+    const playlist = parseHlsMediaPlaylistSegments(
+      await mediaRes.text(),
+      masterChoice.lowestVariantUrl!
+    );
+    expect(playlist.isVod).toBe(true);
+    expect(playlist.segments).toHaveLength(6);
+
+    const persistent = createPersistentStore();
+    const cache = new TwoTierTranslationCache(persistent.store, 1000);
+    const timeline = new TimelineStore();
+    const mtProvider = new OmlxOpenAiCompatProvider({
+      id: 'omlx-quality:Hy-MT3-7B-MLX-6bit',
+      endpoint: { baseUrl: server.baseUrl, apiKey: '', timeoutMs: 5000 },
+      model: 'Hy-MT3-7B-MLX-6bit',
+      preset: 'hy-mt3'
+    });
+
+    const pre = new LookaheadPretranslator(
+      {
+        provider: mtProvider,
+        timelineStore: timeline,
+        translationCache: cache,
+        onBatchSync: () => {},
+        onCueReady: () => {}
+      },
+      {
+        bilingualPolicy: 'en-to-zh',
+        lookaheadSec: 45,
+        contextWindowSize: 2,
+        enableBatchTranslation: true,
+        batchSize: 6
+      }
+    );
+
+    const vodTrackId = 'vod:hls:kick-replay';
+    pre.loadTrack(vodTrackId, [], 0);
+    // Before any segment is transcribed, Buffer Lock sees 0s buffered ahead -> NOT ready!
+    expect(pre.getBufferStatus(0, 8).bufferedAheadSec).toBe(0);
+
+    const vodScheduler = new VodAudioLookaheadScheduler(
+      {
+        processSegment: async (seg, signal) => {
+          const resp = await fetch(seg.url, { signal });
+          const tsBytes = new Uint8Array(await resp.arrayBuffer());
+          const adts = extractAdtsFromMpegTs(tsBytes);
+          expect(adts.length).toBeGreaterThan(0);
+          // Encode synthetic decoded 16kHz PCM16 WAV (simulating Offscreen decodeAudioData)
+          const wavBytes = encodePcm16ToWav([new Int16Array(1600).fill(1200)], 16000);
+          const transcribed = await transcribeWavSegmentOmlx({
+            baseUrl: server.baseUrl,
+            apiKey: '',
+            model: 'Qwen3-ASR-1.7B',
+            languageHint: 'en',
+            wavBytes,
+            segmentId: `vod-seg-${seg.index}`,
+            segmentStartMs: seg.startMs,
+            segmentEndMs: seg.endMs,
+            signal
+          });
+          return transcribed.map((c) => ({
+            ...c,
+            sourceType: 'L3_VOD_LOOKAHEAD' as const
+          }));
+        },
+        onSegmentSeeds: (trackId, seeds) => {
+          pre.appendSeeds(trackId, seeds);
+        }
+      },
+      {
+        lookaheadSec: 12, // Covers segments 0, 1, 2 (0..12s) at t=0
+        concurrency: 2
+      }
+    );
+
+    vodScheduler.loadPlaylist(vodTrackId, playlist.segments, 0);
+    await vodScheduler.waitForIdle(8000);
+    await pre.waitForIdle(8000);
+
+    // Lead 8s is now both ASR-transcribed AND translated -> Buffer Lock unlocks cleanly!
+    expect(vodScheduler.isLeadTranscribed(0, 8)).toBe(true);
+    const bufAt0 = pre.getBufferStatus(0, 8);
+    expect(bufAt0.ready).toBe(true);
+    expect(bufAt0.bufferedAheadSec).toBeGreaterThanOrEqual(8);
+    expect(timeline.findActiveCueAt(500)?.sourceText).toBe('Segment 0 part A.');
+    expect(timeline.findActiveCueAt(500)?.translatedText).toBe('译(Segment 0 part A.)');
+    expect(timeline.findActiveCueAt(6500)?.translatedText).toBe('译(Segment 1 part B.)');
+
+    // User seeks forward to t=16s -> prioritizes segments 4 & 5 immediately!
+    vodScheduler.updatePlaybackTime(16_000, true);
+    pre.updatePlaybackTime(16_000, true);
+    await vodScheduler.waitForIdle(8000);
+    await pre.waitForIdle(8000);
+    await cache.flushWrites();
+
+    expect(vodScheduler.isLeadTranscribed(16_000, 8)).toBe(true);
+    const bufAt16 = pre.getBufferStatus(16_000, 8);
+    expect(bufAt16.ready).toBe(true);
+    expect(timeline.findActiveCueAt(16_500)?.sourceText).toBe('Segment 4 part A.');
+    expect(timeline.findActiveCueAt(16_500)?.translatedText).toBe('译(Segment 4 part A.)');
+    expect(timeline.findActiveCueAt(22_500)?.translatedText).toBe('译(Segment 5 part B.)');
+    expect(persistent.data.size).toBeGreaterThanOrEqual(8);
+  });
+
+  it('9. synchronizes L3-Live Time-Shift delayed audio/video clock with already-finalized bilingual subtitles', async () => {
+    const captureStartedAtMs = 1_750_000_000_000;
+    const delaySec = 7;
+
+    const mtProvider = new OmlxOpenAiCompatProvider({
+      id: 'omlx-quality:Hy-MT3-7B-MLX-6bit',
+      endpoint: { baseUrl: server.baseUrl, apiKey: '', timeoutMs: 5000 },
+      model: 'Hy-MT3-7B-MLX-6bit',
+      preset: 'hy-mt3'
+    });
+    const timeline = new TimelineStore();
+    const scheduler = new DualTrackScheduler(
+      {
+        fastTrack: null,
+        qualityTrack: mtProvider,
+        onCueEmit: (cue) => timeline.upsert(cue)
+      },
+      {
+        bilingualPolicy: 'en-to-zh',
+        contextWindowSize: 4
+      }
+    );
+
+    // Live audio captured at session clock t=1000..3400ms finishes ASR + MT long before t+7000ms!
+    scheduler.handleFinal({
+      cueId: 'live-1',
+      text: 'He is flanking from top river right now!',
+      hintedLang: 'en',
+      startMs: 1000,
+      endMs: 3400,
+      sourceType: 'L3_ASR'
+    });
+    await scheduler.flush();
+
+    // During warmup (now = captureStart + 3s), delayed clock is NOT ready yet (4s remaining)
+    const warmupSnap = computeDelayedPlaybackClockMs(
+      captureStartedAtMs + 3000,
+      captureStartedAtMs,
+      delaySec
+    );
+    expect(warmupSnap.ready).toBe(false);
+    expect(warmupSnap.warmupRemainingMs).toBe(4000);
+
+    // At now = captureStart + 8.5s (delaySec = 7s), delayed video + audio hit t = 1500ms:
+    // TimelineStore returns the ALREADY-FINALIZED bilingual cue at the exact millisecond!
+    const syncedSnap = computeDelayedPlaybackClockMs(
+      captureStartedAtMs + 8500,
+      captureStartedAtMs,
+      delaySec
+    );
+    expect(syncedSnap.ready).toBe(true);
+    expect(syncedSnap.displayClockMs).toBe(1500);
+
+    const activeCue = timeline.findActiveCueAt(syncedSnap.displayClockMs);
+    expect(activeCue).toBeDefined();
+    expect(activeCue!.stage).toBe('final');
+    expect(activeCue!.sourceText).toBe('He is flanking from top river right now!');
+    expect(activeCue!.translatedText).toBe('译(He is flanking from top river right now!)');
   });
 });

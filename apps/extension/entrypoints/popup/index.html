@@ -24,12 +24,20 @@
           <span id="toggleCaptureLabel">开启当前标签页实时字幕</span>
           <kbd>⌥⇧L</kbd>
         </button>
+        <button id="toggleVodLookaheadBtn" class="btn-vod hidden">
+          <span id="toggleVodLookaheadLabel">开启点播音轨超前熟肉 (不延画面)</span>
+          <span class="vod-tag">VOD</span>
+        </button>
         <div id="errorBanner" class="error-banner hidden"></div>
         <div class="meta-row">
           <span id="modePill" class="mode-pill">待机</span>
           <span id="sessionInfo">检测视频中...</span>
         </div>
-        <div class="meta-row secondary-meta">
+        <div class="meta-row secondary-meta stack-meta">
+          <label class="toggle-inline">
+            <input type="checkbox" id="liveTimeShiftToggle" />
+            <span id="liveTimeShiftLabel">直播熟肉时移同步 (延迟 7s，声画字对齐)</span>
+          </label>
           <label class="toggle-inline">
             <input type="checkbox" id="mutePageToggle" />
             <span>静音网页但保留字幕 (仅 L3 实时音频)</span>

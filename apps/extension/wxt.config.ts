@@ -6,11 +6,14 @@ const packagesRoot = resolve(__dirname, '../../packages');
 export default defineConfig({
   outDir: '.output',
   manifest: {
+    // Deterministic public key pins the unpacked Chrome Extension ID (bkhkfieidolkogmgmfbpnoiahablbelh)
+    // across version upgrades and folder renames so chrome.storage and IndexedDB cache are never wiped.
+    key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5UKcOSsIWHPsww4vN3aHt0U7zbXKhaHw+bezK8yQA5iOXICPA09bfHw+g7S/hit6AO3fL9LdhosOut3LHNCWBj0Qedt+Dm6FqGglKedpZ7HSD4TrV0ijR0yGMEA5yZOo5yDe3opCFw+J2CbeZPJjf1ZoP7FXozksMTPfB/+/y/lwBb2XLloFhqEFQ8Ia7xPRn5mQNYYWEgFgVklT75H9Mz3WwSlvaYoqw+8g/Qx601Sd8BLo4vSZDurJUKVLiX4ysVhWSRLGxc+zk4xkC2gHrxfignZxpn/1KqKoYHReBhYr0bek+FM6ulIX33ADnfVSIxuDtixJFRdYmHw9rx7/FQIDAQAB',
     name: 'OmniSub — 全站双语实时字幕 (oMLX)',
     short_name: 'OmniSub',
     description:
       'Universal bilingual (EN↔ZH) real-time video subtitles for YouTube, Bilibili, Kick & any embedded video powered by local oMLX on Apple Silicon.',
-    version: '0.3.0',
+    version: '0.4.0',
     minimum_chrome_version: '116',
     permissions: [
       'tabCapture',

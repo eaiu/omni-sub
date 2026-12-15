@@ -5,9 +5,13 @@ import type {
 } from '@omni-sub/protocol';
 import {
   AsrProviderRegistry,
+  base64ToUint8Array,
   ChromeLocalSpeechProvider,
+  encodePcm16ToWav,
   OmlxChunkedHttpProvider,
   OmlxRealtimeWsProvider,
+  resampleFloat32ToPcm16,
+  uint8ArrayToBase64,
   type AsrSession
 } from '@omni-sub/providers-asr';
 
@@ -20,6 +24,7 @@ interface CaptureRuntime {
   tabId: number;
   stream: MediaStream;
   audioCtx: AudioContext;
+  delayNode: DelayNode;
   gainNode: GainNode;
   workletNode: AudioWorkletNode | null;
   asrSession: AsrSession;
@@ -27,6 +32,40 @@ interface CaptureRuntime {
 }
 
 let active: CaptureRuntime | null = null;
+let decodeCtx: AudioContext | null = null;
+
+function getOrCreateDecodeContext(): AudioContext {
+  if (!decodeCtx || decodeCtx.state === 'closed') {
+    decodeCtx = new AudioContext();
+  }
+  return decodeCtx;
+}
+
+/**
+ * Decodes an encoded future VOD audio segment (ADTS AAC / fMP4 / WebM / MP3) into 16kHz mono WAV
+ * in ~5ms using Chromium's native C++ audio decoder (`AudioContext.decodeAudioData`).
+ */
+async function decodeAudioSegmentToWavBase64(dataBase64: string): Promise<{
+  wavBase64: string;
+  durationMs: number;
+}> {
+  const bytes = base64ToUint8Array(dataBase64);
+  const exactBuf = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(exactBuf).set(bytes);
+  const ctx = getOrCreateDecodeContext();
+  const audioBuf = await ctx.decodeAudioData(exactBuf);
+
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < Math.min(2, audioBuf.numberOfChannels); ch++) {
+    channels.push(audioBuf.getChannelData(ch));
+  }
+  const pcm16 = resampleFloat32ToPcm16(channels, audioBuf.sampleRate, 16000);
+  const wavBytes = encodePcm16ToWav([pcm16], 16000);
+  return {
+    wavBase64: uint8ArrayToBase64(wavBytes),
+    durationMs: Math.round(audioBuf.duration * 1000)
+  };
+}
 
 function emitToBg(msg: OffscreenToBgMessage): void {
   chrome.runtime.sendMessage(msg).catch(() => {});
@@ -67,7 +106,9 @@ async function startCapture(
   tabId: number,
   streamId: string,
   settings: OmniSubSettings,
-  mutePageAudio: boolean
+  mutePageAudio: boolean,
+  liveTimeShiftSec: number,
+  captureStartedAtMs: number
 ): Promise<void> {
   if (active) {
     await stopActiveCapture();
@@ -96,10 +137,15 @@ async function startCapture(
   }
   const sourceNode = audioCtx.createMediaStreamSource(stream);
 
-  // Route captured audio back to speakers so user hears video normally (tabCapture mutes tab by default)
+  // Route captured audio through an optional sample-accurate DelayNode (for L3-Live time-shift sync)
+  // before reaching speakers (tabCapture mutes tab by default).
+  const delayNode = audioCtx.createDelay(15);
+  delayNode.delayTime.value = Math.max(0, Math.min(14, liveTimeShiftSec || 0));
+
   const gainNode = audioCtx.createGain();
   gainNode.gain.value = mutePageAudio ? 0 : 1;
-  sourceNode.connect(gainNode);
+  sourceNode.connect(delayNode);
+  delayNode.connect(gainNode);
   gainNode.connect(audioCtx.destination);
 
   let provider =
@@ -109,7 +155,8 @@ async function startCapture(
     new Set([...(settings.asr.hotwords ?? []), ...Object.keys(settings.glossary ?? {})])
   );
 
-  const startedAt = Date.now();
+  // Use shared epoch anchor from Background so Offscreen audio timestamps match VideoTimeShiftEngine!
+  const startedAt = captureStartedAtMs > 0 ? captureStartedAtMs : Date.now();
   let lastLevelEmit = 0;
 
   const sessionConfig = {
@@ -193,7 +240,6 @@ async function startCapture(
         throw primaryErr;
       }
     } else {
-      // Clean up acquired stream & AudioContext before rethrowing so tab isn't stuck muted
       try {
         await audioCtx.close();
       } catch {
@@ -211,11 +257,11 @@ async function startCapture(
     workletNode.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
       if (!active) return;
       const pcm16 = new Int16Array(ev.data);
-      const elapsedMs = Date.now() - active.startedAt;
+      const elapsedMs = Math.max(0, Date.now() - active.startedAt);
       active.asrSession.pushPcm16(pcm16, elapsedMs);
     };
 
-    // Connect AudioWorklet through a zero-gain sink so Chromium's audio graph keeps pulling frames
+    // Connect AudioWorklet directly to un-delayed sourceNode so ASR always runs ahead of DelayNode!
     const silentSink = audioCtx.createGain();
     silentSink.gain.value = 0;
     sourceNode.connect(workletNode);
@@ -227,6 +273,7 @@ async function startCapture(
     tabId,
     stream,
     audioCtx,
+    delayNode,
     gainNode,
     workletNode,
     asrSession,
@@ -246,7 +293,14 @@ async function startCapture(
 
 chrome.runtime.onMessage.addListener((msg: BgToOffscreenMessage, _sender, sendResponse) => {
   if (msg.type === 'OFFSCREEN_START_CAPTURE') {
-    startCapture(msg.tabId, msg.streamId, msg.settings, msg.mutePageAudio)
+    startCapture(
+      msg.tabId,
+      msg.streamId,
+      msg.settings,
+      msg.mutePageAudio,
+      msg.liveTimeShiftSec,
+      msg.captureStartedAtMs
+    )
       .then(() => sendResponse({ ok: true }))
       .catch((err) => {
         const errorText = err instanceof Error ? err.message : String(err);
@@ -274,6 +328,31 @@ chrome.runtime.onMessage.addListener((msg: BgToOffscreenMessage, _sender, sendRe
     }
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg.type === 'OFFSCREEN_SET_TIME_SHIFT') {
+    if (active) {
+      const clamped = Math.max(0, Math.min(14, msg.delaySec || 0));
+      try {
+        active.delayNode.delayTime.setTargetAtTime(clamped, active.audioCtx.currentTime, 0.03);
+      } catch {
+        active.delayNode.delayTime.value = clamped;
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'OFFSCREEN_DECODE_AUDIO_SEGMENT') {
+    decodeAudioSegmentToWavBase64(msg.dataBase64)
+      .then((res) => sendResponse({ ok: true, ...res }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        })
+      );
+    return true;
   }
 
   if (msg.type === 'OFFSCREEN_UPDATE_SETTINGS') {

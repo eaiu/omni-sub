@@ -169,6 +169,37 @@
             <textarea id="customPromptInput" rows="5"></textarea>
           </label>
         </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>4. 配置文件持久化与跨版本更新保护</h2>
+              <p class="hint" id="persistSummaryText">
+                扩展已内置固定公钥锁定 Extension ID，后续解压新版本覆盖加载时自动保留全部配置与本地翻译缓存，并同步镜像至 Chrome Sync。
+              </p>
+            </div>
+            <span id="extensionIdPill" class="status-pill ok">ID 已锁定</span>
+          </div>
+          <div class="persist-actions">
+            <button id="exportConfigBtn" class="btn-secondary">导出配置 JSON</button>
+            <button id="importConfigBtn" class="btn-secondary">导入配置 JSON</button>
+            <input
+              id="importConfigFile"
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+            />
+            <button id="bindConfigFileBtn" class="btn-secondary">
+              绑定本机 omnisub.config.json（自动同步）
+            </button>
+            <button id="reloadBoundFileBtn" class="btn-secondary hidden">
+              从绑定文件恢复
+            </button>
+          </div>
+          <p class="hint" id="boundFileStatusText">
+            可选：绑定本机磁盘上的 <code>omnisub.config.json</code> 后，每次点击「保存配置」都会自动镜像落盘；跨设备或换浏览器也可一键导入恢复。
+          </p>
+        </div>
       </section>
 
       <!-- TAB 2: BENCHMARK LAB -->
@@ -313,6 +344,43 @@
               <span>检测到视频播放时静默预热本地模型（消除首次 2.5s 冷启动延迟）</span>
             </label>
           </div>
+        </div>
+
+        <div class="card">
+          <h2>生肉转熟肉同步引擎（起播缓冲锁 · 点播超前 · 直播时移）</h2>
+          <div class="grid-2">
+            <label class="field checkbox-field">
+              <input id="enableBufferLockInput" type="checkbox" />
+              <span>起播与拖拽「熟肉缓冲锁」（短暂暂停直至前方双语字幕译好再放，无生肉闪烁；点击胶囊可随时跳过）</span>
+            </label>
+            <label class="field">
+              <span>起播缓冲目标时长（4–20 秒，默认 8s）</span>
+              <input id="bufferLockLeadSecInput" type="number" min="4" max="20" step="1" />
+            </label>
+          </div>
+          <div class="grid-2" style="margin-top: 12px">
+            <label class="field checkbox-field">
+              <input id="enableVodAudioLookaheadInput" type="checkbox" />
+              <span>启用点播音轨超前预制熟肉（HLS m3u8 / MSE DASH 提前解轨识别，不延迟画面且支持 2x 倍速）</span>
+            </label>
+            <label class="field">
+              <span>点播音轨超前预制窗口（15–120 秒，默认 45s）</span>
+              <input id="vodAudioLookaheadSecInput" type="number" min="15" max="120" step="5" />
+            </label>
+          </div>
+          <div class="grid-2" style="margin-top: 12px">
+            <label class="field checkbox-field">
+              <input id="enableLiveTimeShiftInput" type="checkbox" />
+              <span>启用真直播音画同步时移引擎（WebCodecs 硬件延迟 + Web Audio 延时，声画字毫秒级齐出）</span>
+            </label>
+            <label class="field">
+              <span>直播时移同步延迟（5–12 秒，默认 7s）</span>
+              <input id="liveTimeShiftSecInput" type="number" min="5" max="12" step="1" />
+            </label>
+          </div>
+          <p class="hint">
+            安全保障：若直播站点启用 DRM 或跨域画布保护导致无法抓取视频帧，时移引擎会自动退回 0 秒延迟并立即归零音频延时，绝不出现声画错位。
+          </p>
         </div>
 
         <div class="card">

@@ -20,17 +20,30 @@ import {
   runTranslationBenchmark,
   TimelineStore,
   TwoTierTranslationCache,
+  VodAudioLookaheadScheduler,
+  type TrackCueSeed,
   type TranslationRunner
 } from '@omni-sub/core';
 import {
+  isSniffableMediaPlaylistRequest,
   isSniffableSubtitleRequest,
   normalizeLangCode,
+  parseHlsMasterMediaStream,
   parseHlsMasterSubtitlePlaylists,
+  parseHlsMediaPlaylistSegments,
   parseHlsSubtitlePlaylist,
   parseSubtitlePayload,
   pickBestTrack,
   type ParsedCueSeed
 } from '@omni-sub/adapters-site';
+import {
+  base64ToUint8Array,
+  concatBinaryChunks,
+  extractAdtsFromMpegTs,
+  isMpegTsSegment,
+  transcribeWavSegmentOmlx,
+  uint8ArrayToBase64
+} from '@omni-sub/providers-asr';
 import {
   ChromeBuiltInTranslatorProvider,
   createChromeLanguageDetector,
@@ -39,7 +52,12 @@ import {
   OmlxOpenAiCompatProvider
 } from '@omni-sub/providers-mt';
 import { electPrimaryCandidate } from '@omni-sub/renderer';
-import { loadSettings, saveSettings } from '../lib/storage.js';
+import {
+  exportSettingsJson,
+  loadSettings,
+  replaceSettingsFromJson,
+  saveSettings
+} from '../lib/storage.js';
 import { createIndexedDbCacheStore } from '../lib/translation-cache-db.js';
 
 const SESSION_STORAGE_KEY = 'omnisub_active_session_v1';
@@ -56,15 +74,26 @@ interface TabRuntime {
   timeline: TimelineStore;
   scheduler: DualTrackScheduler;
   pretranslator: LookaheadPretranslator;
+  vodScheduler: VodAudioLookaheadScheduler;
   availableTracks: Map<string, CaptionTrackInfo>;
   loadedPayloads: Map<string, ParsedCueSeed[]>;
   sniffedUrls: Set<string>;
   activeTrackId: string | null;
-  activeTrackMode: 'L1' | 'L2' | null;
+  activeTrackMode: 'L1' | 'L2' | 'L3_VOD' | null;
   currentVideoKey: string;
   currentPlaybackTimeMs: number;
   nativeTrackDisabled: boolean;
   lastProgressBroadcastAt: number;
+  // L3-VOD Audio Look-Ahead state
+  hlsMediaPlaylistUrl: string | null;
+  hlsInitSegmentBytes: Uint8Array | null;
+  mseInitSegmentBytes: Uint8Array | null;
+  mseSeenKeys: Set<string>;
+  vodSource: 'hls' | 'mse' | null;
+  vodActive: boolean;
+  // Buffer Lock state
+  bufferLockActive: boolean;
+  bufferLockSkippedAtMs: number | null;
 }
 
 export default defineBackground(() => {
@@ -97,9 +126,42 @@ export default defineBackground(() => {
     }
     if (tabId !== null) {
       const rt = tabRuntimes.get(tabId);
+      if (rt && rt.vodActive) {
+        const progress = rt.pretranslator.getProgress();
+        const vodProg = rt.vodScheduler.getProgress();
+        const bufStatus = rt.pretranslator.getBufferStatus(
+          rt.currentPlaybackTimeMs,
+          settings.subbedSync.bufferLockLeadSec
+        );
+        return {
+          activeTabId: tabId,
+          activeFrameId: rt.primaryFrameId,
+          mode: 'L3_VOD',
+          isCapturingAudio: false,
+          pageAudioMuted: false,
+          asrEngine: settings.asr.engine,
+          asrModel: settings.asr.model,
+          mtModel: settings.qualityMt.model,
+          activeTrackId: rt.activeTrackId ?? undefined,
+          activeTrackLabel:
+            rt.vodSource === 'hls' ? 'HLS 点播音轨超前熟肉' : 'MSE 音轨超前熟肉',
+          pretranslatedCount: progress.translated,
+          totalTrackCues: progress.total,
+          bufferedAheadSec: bufStatus.bufferedAheadSec,
+          isVodLookaheadActive: true,
+          vodLookaheadSource: rt.vodSource ?? undefined,
+          vodLookaheadProgress: vodProg.totalSegments > 0 ? vodProg : undefined,
+          cacheHitRate,
+          lastError: session.lastError
+        };
+      }
       if (rt && rt.activeTrackId && rt.activeTrackMode) {
         const track = rt.availableTracks.get(rt.activeTrackId);
         const progress = rt.pretranslator.getProgress();
+        const bufStatus = rt.pretranslator.getBufferStatus(
+          rt.currentPlaybackTimeMs,
+          settings.subbedSync.bufferLockLeadSec
+        );
         return {
           activeTabId: tabId,
           activeFrameId: rt.primaryFrameId,
@@ -113,6 +175,7 @@ export default defineBackground(() => {
           activeTrackLabel: track?.label,
           pretranslatedCount: progress.translated,
           totalTrackCues: progress.total,
+          bufferedAheadSec: bufStatus.bufferedAheadSec,
           cacheHitRate,
           lastError: session.lastError
         };
@@ -125,6 +188,8 @@ export default defineBackground(() => {
       activeTrackLabel: undefined,
       pretranslatedCount: undefined,
       totalTrackCues: undefined,
+      bufferedAheadSec: undefined,
+      isVodLookaheadActive: false,
       cacheHitRate
     };
   };
@@ -316,6 +381,7 @@ export default defineBackground(() => {
         onProgress: (translated, total) => {
           const current = tabRuntimes.get(tabId);
           if (!current) return;
+          evaluateBufferLock(tabId, false);
           const now = Date.now();
           if (
             translated === 0 ||
@@ -347,6 +413,79 @@ export default defineBackground(() => {
       }
     );
 
+    const vodScheduler = new VodAudioLookaheadScheduler(
+      {
+        processSegment: async (seg, signal) => {
+          const currentRt = tabRuntimes.get(tabId);
+          if (!currentRt) return [];
+
+          const rawBytes = await fetchBinarySegment(seg.url, signal);
+          if (!rawBytes || rawBytes.byteLength === 0) return [];
+
+          let audioBytes: Uint8Array;
+          let mimeType = 'audio/aac';
+          if (isMpegTsSegment(rawBytes)) {
+            audioBytes = extractAdtsFromMpegTs(rawBytes);
+            mimeType = 'audio/aac';
+          } else if (currentRt.hlsInitSegmentBytes) {
+            audioBytes = concatBinaryChunks(currentRt.hlsInitSegmentBytes, rawBytes);
+            mimeType = 'audio/mp4';
+          } else {
+            audioBytes = rawBytes;
+            mimeType = 'audio/mp4';
+          }
+          if (audioBytes.byteLength < 64) return [];
+
+          const wavBytes = await decodeAudioViaOffscreen(audioBytes, mimeType);
+          if (signal.aborted || !wavBytes) return [];
+
+          const mergedHotwords = Array.from(
+            new Set([...(settings.asr.hotwords ?? []), ...Object.keys(settings.glossary ?? {})])
+          );
+          const transcribed = await transcribeWavSegmentOmlx({
+            baseUrl: settings.endpoint.baseUrl,
+            apiKey: settings.endpoint.apiKey,
+            model: settings.asr.model,
+            languageHint: settings.asr.languageHint,
+            hotwords: mergedHotwords,
+            wavBytes,
+            segmentId: `vod-hls-${seg.index}`,
+            segmentStartMs: seg.startMs,
+            segmentEndMs: seg.endMs,
+            signal
+          });
+
+          return transcribed.map<TrackCueSeed>((c) => ({
+            id: c.id,
+            startMs: c.startMs,
+            endMs: c.endMs,
+            sourceText: c.sourceText,
+            sourceLang: c.sourceLang,
+            sourceType: 'L3_VOD_LOOKAHEAD'
+          }));
+        },
+        onSegmentSeeds: (trackId, seeds) => {
+          const currentRt = tabRuntimes.get(tabId);
+          if (!currentRt || !currentRt.vodActive) return;
+          currentRt.pretranslator.appendSeeds(trackId, seeds, currentRt.currentPlaybackTimeMs);
+          evaluateBufferLock(tabId, false);
+          broadcastSessionToUi(tabId);
+        },
+        onProgress: () => {
+          evaluateBufferLock(tabId, false);
+          broadcastSessionToUi(tabId);
+        },
+        onError: (err) => {
+          session = { ...session, lastError: `[点播超前ASR] ${err.message}` };
+          broadcastSessionToUi(tabId);
+        }
+      },
+      {
+        lookaheadSec: settings.subbedSync.vodAudioLookaheadSec,
+        concurrency: 2
+      }
+    );
+
     rt = {
       candidates: new Map(),
       primaryFrameId: null,
@@ -355,6 +494,7 @@ export default defineBackground(() => {
       timeline: sharedTimeline,
       scheduler,
       pretranslator,
+      vodScheduler,
       availableTracks: new Map(),
       loadedPayloads: new Map(),
       sniffedUrls: new Set(),
@@ -363,22 +503,292 @@ export default defineBackground(() => {
       currentVideoKey: '',
       currentPlaybackTimeMs: 0,
       nativeTrackDisabled: false,
-      lastProgressBroadcastAt: 0
+      lastProgressBroadcastAt: 0,
+      hlsMediaPlaylistUrl: null,
+      hlsInitSegmentBytes: null,
+      mseInitSegmentBytes: null,
+      mseSeenKeys: new Set(),
+      vodSource: null,
+      vodActive: false,
+      bufferLockActive: false,
+      bufferLockSkippedAtMs: null
     };
     tabRuntimes.set(tabId, rt);
     return rt;
+  };
+
+  const getPrimaryPort = (rt: TabRuntime): chrome.runtime.Port | undefined => {
+    return (
+      (rt.primaryFrameId !== null ? rt.ports.get(rt.primaryFrameId) : undefined) ??
+      rt.ports.get(0) ??
+      rt.ports.values().next().value
+    );
+  };
+
+  const evaluateBufferLock = (tabId: number, allowEngage: boolean): void => {
+    const rt = tabRuntimes.get(tabId);
+    if (!rt) return;
+
+    const primaryPort = getPrimaryPort(rt);
+    if (!primaryPort) return;
+
+    const isLiveHere = session.isCapturingAudio && session.activeTabId === tabId;
+    if (isLiveHere || !settings.subbedSync.enableBufferLock) {
+      if (rt.bufferLockActive) {
+        rt.bufferLockActive = false;
+        safePost(primaryPort, {
+          type: 'BUFFER_LOCK_STATE',
+          active: false,
+          readyCues: 0,
+          totalCues: 0
+        });
+      }
+      return;
+    }
+
+    const hasManagedTrack = rt.pretranslator.hasTrack() || rt.vodActive;
+    if (!hasManagedTrack) return;
+
+    const leadSec = settings.subbedSync.bufferLockLeadSec;
+    const buf = rt.pretranslator.getBufferStatus(rt.currentPlaybackTimeMs, leadSec);
+    const vodLeadReady =
+      !rt.vodActive ||
+      !rt.vodScheduler.hasPlaylist() ||
+      rt.vodScheduler.isLeadTranscribed(rt.currentPlaybackTimeMs, leadSec);
+
+    const ready = buf.ready && vodLeadReady;
+
+    if (ready) {
+      if (rt.bufferLockActive) {
+        rt.bufferLockActive = false;
+        safePost(primaryPort, {
+          type: 'BUFFER_LOCK_STATE',
+          active: false,
+          readyCues: buf.translatedInLead,
+          totalCues: buf.totalInLead
+        });
+      }
+      return;
+    }
+
+    // Do not re-pause if user explicitly clicked "跳过" near this playback timestamp
+    if (
+      rt.bufferLockSkippedAtMs !== null &&
+      Math.abs(rt.currentPlaybackTimeMs - rt.bufferLockSkippedAtMs) < 3500
+    ) {
+      return;
+    }
+
+    if (allowEngage || rt.bufferLockActive) {
+      rt.bufferLockActive = true;
+      safePost(primaryPort, {
+        type: 'BUFFER_LOCK_STATE',
+        active: true,
+        readyCues: buf.translatedInLead,
+        totalCues: buf.totalInLead,
+        label: rt.vodActive ? '音轨超前熟肉缓冲中' : '熟肉缓冲中',
+        timeoutMs: settings.subbedSync.bufferLockTimeoutMs
+      });
+    }
+  };
+
+  const decodeAudioViaOffscreen = async (
+    audioBytes: Uint8Array,
+    mimeType: string
+  ): Promise<Uint8Array | null> => {
+    await ensureOffscreenDocument();
+    const requestId = `dec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const resp = (await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_DECODE_AUDIO_SEGMENT',
+      requestId,
+      dataBase64: uint8ArrayToBase64(audioBytes),
+      mimeType
+    } satisfies BgToOffscreenMessage)) as { ok?: boolean; wavBase64?: string } | undefined;
+
+    if (!resp?.ok || !resp.wavBase64) return null;
+    return base64ToUint8Array(resp.wavBase64);
+  };
+
+  const stopVodAudioLookahead = (tabId: number): void => {
+    const rt = tabRuntimes.get(tabId);
+    if (!rt) return;
+    rt.vodActive = false;
+    rt.vodSource = null;
+    rt.vodScheduler.clear();
+    rt.mseSeenKeys.clear();
+    if (rt.activeTrackMode === 'L3_VOD') {
+      rt.pretranslator.clear();
+      rt.activeTrackId = null;
+      rt.activeTrackMode = null;
+    }
+    for (const port of rt.ports.values()) {
+      safePost(port, { type: 'SET_MSE_TAP_ENABLED', enabled: false });
+      safePost(port, { type: 'BUFFER_LOCK_STATE', active: false, readyCues: 0, totalCues: 0 });
+    }
+    rt.bufferLockActive = false;
+    broadcastSessionToUi(tabId);
+  };
+
+  const startVodAudioLookahead = async (tabId: number): Promise<void> => {
+    if (session.isCapturingAudio && session.activeTabId === tabId) {
+      await stopLiveCapture();
+    }
+
+    settings = await loadSettings();
+    translationCache.setEnabled(settings.enablePersistentCache);
+    const rt = getOrCreateTabRuntime(tabId);
+    void maybeWarmupModel(false);
+
+    // Ensure content script is attached if tab predates extension reload
+    if (rt.ports.size === 0) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          files: ['content-scripts/content.js']
+        });
+        await new Promise((r) => setTimeout(r, 220));
+      } catch {
+        // ignore restricted pages
+      }
+    }
+
+    rt.pretranslator.clear();
+    rt.vodScheduler.clear();
+    rt.timeline.clear();
+    rt.mseSeenKeys.clear();
+    rt.bufferLockSkippedAtMs = null;
+    dispatchClearToTab(tabId);
+
+    const trackId = `vod:${rt.currentVideoKey || tabId}:${Date.now()}`;
+    rt.activeTrackId = trackId;
+    rt.activeTrackMode = 'L3_VOD';
+    rt.vodActive = true;
+    rt.vodScheduler.updateConfig({ lookaheadSec: settings.subbedSync.vodAudioLookaheadSec });
+
+    // Path A: HLS VOD Playlist Look-Ahead (Kick VOD & all HLS VOD sites!)
+    if (rt.hlsMediaPlaylistUrl) {
+      const playlistUrl = rt.hlsMediaPlaylistUrl;
+      const rawM3u8 = await fetchSubtitleTextFromBackground(playlistUrl, 'generic');
+      if (rawM3u8) {
+        let targetPlaylistUrl = playlistUrl;
+        let mediaM3u8 = rawM3u8;
+
+        const masterChoice = parseHlsMasterMediaStream(rawM3u8, playlistUrl);
+        if (masterChoice.isMaster) {
+          const pickedUrl = masterChoice.audioPlaylistUrl ?? masterChoice.lowestVariantUrl;
+          if (pickedUrl) {
+            const fetchedVariant = await fetchSubtitleTextFromBackground(pickedUrl, 'generic');
+            if (fetchedVariant) {
+              targetPlaylistUrl = pickedUrl;
+              mediaM3u8 = fetchedVariant;
+            }
+          }
+        }
+
+        const parsed = parseHlsMediaPlaylistSegments(mediaM3u8, targetPlaylistUrl);
+        if (parsed.segments.length >= 2) {
+          rt.hlsInitSegmentBytes = parsed.initSegmentUrl
+            ? await fetchBinarySegment(parsed.initSegmentUrl)
+            : null;
+          rt.vodSource = 'hls';
+          rt.vodScheduler.loadPlaylist(trackId, parsed.segments, rt.currentPlaybackTimeMs);
+          evaluateBufferLock(tabId, true);
+          broadcastSessionToUi(tabId);
+          return;
+        }
+      }
+    }
+
+    // Path B: Universal MSE Audio SourceBuffer Tap (YouTube / Bilibili / DASH VODs without captions)
+    rt.vodSource = 'mse';
+    for (const port of rt.ports.values()) {
+      safePost(port, { type: 'SET_MSE_TAP_ENABLED', enabled: true });
+    }
+    broadcastSessionToUi(tabId);
+  };
+
+  const handleMseAudioSegment = async (
+    tabId: number,
+    msg: {
+      mimeType: string;
+      startMs: number;
+      endMs: number;
+      isInit: boolean;
+      dataBase64: string;
+    }
+  ): Promise<void> => {
+    const rt = tabRuntimes.get(tabId);
+    if (!rt || !rt.vodActive || rt.vodSource !== 'mse') return;
+
+    const bytes = base64ToUint8Array(msg.dataBase64);
+    if (msg.isInit) {
+      rt.mseInitSegmentBytes = bytes;
+      return;
+    }
+
+    const dedupeKey = `${Math.round(msg.startMs / 500)}:${Math.round(msg.endMs / 500)}`;
+    if (rt.mseSeenKeys.has(dedupeKey)) return;
+    rt.mseSeenKeys.add(dedupeKey);
+
+    const payload = rt.mseInitSegmentBytes
+      ? concatBinaryChunks(rt.mseInitSegmentBytes, bytes)
+      : bytes;
+    const wavBytes = await decodeAudioViaOffscreen(payload, msg.mimeType);
+    if (!wavBytes || !rt.vodActive) return;
+
+    const mergedHotwords = Array.from(
+      new Set([...(settings.asr.hotwords ?? []), ...Object.keys(settings.glossary ?? {})])
+    );
+    const transcribed = await transcribeWavSegmentOmlx({
+      baseUrl: settings.endpoint.baseUrl,
+      apiKey: settings.endpoint.apiKey,
+      model: settings.asr.model,
+      languageHint: settings.asr.languageHint,
+      hotwords: mergedHotwords,
+      wavBytes,
+      segmentId: `vod-mse-${Math.round(msg.startMs)}`,
+      segmentStartMs: msg.startMs,
+      segmentEndMs: msg.endMs
+    });
+    if (!rt.vodActive || transcribed.length === 0) return;
+
+    const trackId = rt.activeTrackId ?? `vod-mse:${tabId}`;
+    const seeds: TrackCueSeed[] = transcribed.map((c) => ({
+      id: c.id,
+      startMs: c.startMs,
+      endMs: c.endMs,
+      sourceText: c.sourceText,
+      sourceLang: c.sourceLang,
+      sourceType: 'L3_VOD_LOOKAHEAD'
+    }));
+    rt.pretranslator.appendSeeds(trackId, seeds, rt.currentPlaybackTimeMs);
+    evaluateBufferLock(tabId, false);
+    broadcastSessionToUi(tabId);
   };
 
   const resetTabNativeTracks = (tabId: number, clearTimeline = true): void => {
     const rt = tabRuntimes.get(tabId);
     if (!rt) return;
     rt.pretranslator.clear();
+    rt.vodScheduler.clear();
+    rt.vodActive = false;
+    rt.vodSource = null;
+    rt.hlsMediaPlaylistUrl = null;
+    rt.hlsInitSegmentBytes = null;
+    rt.mseInitSegmentBytes = null;
+    rt.mseSeenKeys.clear();
+    rt.bufferLockActive = false;
+    rt.bufferLockSkippedAtMs = null;
     rt.availableTracks.clear();
     rt.loadedPayloads.clear();
     rt.sniffedUrls.clear();
     rt.activeTrackId = null;
     rt.activeTrackMode = null;
     rt.nativeTrackDisabled = false;
+    for (const port of rt.ports.values()) {
+      safePost(port, { type: 'SET_MSE_TAP_ENABLED', enabled: false });
+      safePost(port, { type: 'BUFFER_LOCK_STATE', active: false, readyCues: 0, totalCues: 0 });
+    }
     if (clearTimeline) {
       rt.timeline.clear();
       dispatchClearToTab(tabId);
@@ -392,15 +802,21 @@ export default defineBackground(() => {
     seeds: ParsedCueSeed[]
   ): void => {
     const rt = getOrCreateTabRuntime(tabId);
+    if (rt.vodActive) {
+      stopVodAudioLookahead(tabId);
+    }
     rt.activeTrackId = track.id;
     rt.activeTrackMode = track.sourceType === 'L1_API' ? 'L1' : 'L2';
     rt.nativeTrackDisabled = false;
+    rt.bufferLockSkippedAtMs = null;
     track.cueCount = seeds.length;
     rt.availableTracks.set(track.id, track);
     rt.loadedPayloads.set(track.id, seeds);
 
     session = { ...session, lastError: undefined };
     rt.pretranslator.loadTrack(track.id, seeds, rt.currentPlaybackTimeMs);
+    // Slight delay allows 0ms IndexedDB bulk hydration to settle before engaging Buffer Lock!
+    setTimeout(() => evaluateBufferLock(tabId, true), 60);
     broadcastSessionToUi(tabId);
   };
 
@@ -647,6 +1063,9 @@ export default defineBackground(() => {
     settings = await loadSettings();
     translationCache.setEnabled(settings.enablePersistentCache);
     const rt = getOrCreateTabRuntime(tabId);
+    if (rt.vodActive) {
+      stopVodAudioLookahead(tabId);
+    }
 
     // Warm up quality MT model in background while tabCapture initializes so first sentence has zero cold TTFT
     void maybeWarmupModel(false);
@@ -699,6 +1118,12 @@ export default defineBackground(() => {
 
     await ensureOffscreenDocument();
 
+    const captureStartedAtMs = Date.now();
+    const wantTimeShift = settings.subbedSync.enableLiveTimeShift;
+    const delaySec = wantTimeShift
+      ? Math.max(5, Math.min(12, settings.subbedSync.liveTimeShiftSec))
+      : 0;
+
     session = {
       activeTabId: tabId,
       activeFrameId: rt.primaryFrameId,
@@ -708,6 +1133,9 @@ export default defineBackground(() => {
       asrEngine: settings.asr.engine,
       asrModel: settings.asr.model,
       mtModel: settings.qualityMt.model,
+      liveTimeShiftActive: wantTimeShift,
+      liveTimeShiftSec: delaySec,
+      captureStartedAtMs,
       lastError: undefined
     };
     await persistSession();
@@ -722,12 +1150,37 @@ export default defineBackground(() => {
       tabId,
       streamId,
       settings,
-      mutePageAudio: false
+      mutePageAudio: false,
+      liveTimeShiftSec: delaySec,
+      captureStartedAtMs
     });
+
+    const primaryPort = getPrimaryPort(rt);
+    if (primaryPort && wantTimeShift) {
+      safePost(primaryPort, {
+        type: 'CONFIGURE_LIVE_TIMESHIFT',
+        enabled: true,
+        delaySec,
+        captureStartedAtMs
+      });
+    }
   };
 
   const stopLiveCapture = async (): Promise<void> => {
     const prevTabId = session.activeTabId;
+    if (prevTabId !== null) {
+      const rt = tabRuntimes.get(prevTabId);
+      if (rt) {
+        for (const port of rt.ports.values()) {
+          safePost(port, {
+            type: 'CONFIGURE_LIVE_TIMESHIFT',
+            enabled: false,
+            delaySec: 0,
+            captureStartedAtMs: 0
+          });
+        }
+      }
+    }
     try {
       await sendToOffscreen({ type: 'OFFSCREEN_STOP_CAPTURE' });
     } catch {
@@ -739,7 +1192,10 @@ export default defineBackground(() => {
       ...session,
       mode: 'idle',
       isCapturingAudio: false,
-      pageAudioMuted: false
+      pageAudioMuted: false,
+      liveTimeShiftActive: false,
+      liveTimeShiftSec: 0,
+      captureStartedAtMs: undefined
     };
     await persistSession();
     if (prevTabId !== null) {
@@ -775,10 +1231,14 @@ export default defineBackground(() => {
         enableBackgroundPrefetch: next.enableBackgroundPrefetch
       });
 
+      rt.vodScheduler.updateConfig({
+        lookaheadSec: next.subbedSync.vodAudioLookaheadSec
+      });
+
       for (const port of rt.ports.values()) {
         safePost(port, { type: 'SETTINGS_UPDATED', settings: next });
       }
-      if (rt.activeTrackId) {
+      if (rt.activeTrackId || rt.vodActive) {
         broadcastSessionToUi(tabId);
       }
     }
@@ -793,6 +1253,35 @@ export default defineBackground(() => {
 
     if (session.isCapturingAudio) {
       sendToOffscreen({ type: 'OFFSCREEN_UPDATE_SETTINGS', settings: next }).catch(() => {});
+      // Live toggle of Time-Shift while capture is already running
+      const wantShift = next.subbedSync.enableLiveTimeShift;
+      const delaySec = wantShift ? Math.max(5, Math.min(12, next.subbedSync.liveTimeShiftSec)) : 0;
+      if (
+        Boolean(session.liveTimeShiftActive) !== wantShift ||
+        (wantShift && session.liveTimeShiftSec !== delaySec)
+      ) {
+        const activeTabId = session.activeTabId;
+        const anchorMs = session.captureStartedAtMs ?? Date.now();
+        session = {
+          ...session,
+          liveTimeShiftActive: wantShift,
+          liveTimeShiftSec: delaySec
+        };
+        await persistSession();
+        sendToOffscreen({ type: 'OFFSCREEN_SET_TIME_SHIFT', delaySec }).catch(() => {});
+        if (activeTabId !== null) {
+          const rt = tabRuntimes.get(activeTabId);
+          const primaryPort = rt ? getPrimaryPort(rt) : undefined;
+          if (primaryPort) {
+            safePost(primaryPort, {
+              type: 'CONFIGURE_LIVE_TIMESHIFT',
+              enabled: wantShift,
+              delaySec,
+              captureStartedAtMs: anchorMs
+            });
+          }
+        }
+      }
     }
   };
 
@@ -867,8 +1356,43 @@ export default defineBackground(() => {
 
       if (msg.type === 'VIDEO_TIME_UPDATE') {
         rt.currentPlaybackTimeMs = msg.currentTimeMs;
+        if (msg.seeking) {
+          rt.bufferLockSkippedAtMs = null;
+        }
+        if (rt.vodActive && rt.vodScheduler.hasPlaylist()) {
+          rt.vodScheduler.updatePlaybackTime(msg.currentTimeMs, Boolean(msg.seeking));
+        }
         if (rt.pretranslator.hasTrack()) {
           rt.pretranslator.updatePlaybackTime(msg.currentTimeMs, Boolean(msg.seeking));
+          evaluateBufferLock(tabId, Boolean(msg.seeking));
+        }
+        return;
+      }
+
+      if (msg.type === 'BUFFER_LOCK_SKIPPED') {
+        rt.bufferLockActive = false;
+        rt.bufferLockSkippedAtMs = rt.currentPlaybackTimeMs;
+        return;
+      }
+
+      if (msg.type === 'MSE_AUDIO_SEGMENT') {
+        void handleMseAudioSegment(tabId, msg).catch(() => {});
+        return;
+      }
+
+      if (msg.type === 'LIVE_TIMESHIFT_STATUS') {
+        if (session.isCapturingAudio && session.activeTabId === tabId) {
+          session = {
+            ...session,
+            liveTimeShiftActive: msg.active,
+            liveTimeShiftSec: msg.active ? msg.delaySec : 0,
+            lastError: msg.reason ?? session.lastError
+          };
+          if (!msg.active) {
+            // Critical safety invariant: always zero out Offscreen audio delay if video delay fell back!
+            sendToOffscreen({ type: 'OFFSCREEN_SET_TIME_SHIFT', delaySec: 0 }).catch(() => {});
+          }
+          void persistSession();
         }
         return;
       }
@@ -1044,24 +1568,37 @@ export default defineBackground(() => {
     });
   });
 
-  // 2. Read-only MV3 webRequest L2 subtitle sniffer (.vtt / .srt / subtitle .m3u8)
+  // 2. Read-only MV3 webRequest sniffer (L2 subtitles .vtt/.srt/.m3u8 + L3-VOD HLS media .m3u8)
   chrome.webRequest.onCompleted.addListener(
     (details) => {
-      if (!settings.preferNativeTracks || !settings.enableNetworkSniffer) return;
       if (details.tabId < 0) return; // Ignore extension's own background fetches
       if (details.statusCode < 200 || details.statusCode >= 300) return;
 
       const contentType = details.responseHeaders?.find(
         (h) => h.name.toLowerCase() === 'content-type'
       )?.value;
-      const kind = isSniffableSubtitleRequest(details.url, contentType);
-      if (!kind) return;
 
-      const rt = getOrCreateTabRuntime(details.tabId);
-      if (rt.sniffedUrls.has(details.url)) return;
-      rt.sniffedUrls.add(details.url);
+      // Path A: L2 Subtitle file or subtitle playlist
+      if (settings.preferNativeTracks && settings.enableNetworkSniffer) {
+        const kind = isSniffableSubtitleRequest(details.url, contentType);
+        if (kind) {
+          const rt = getOrCreateTabRuntime(details.tabId);
+          if (rt.sniffedUrls.has(details.url)) return;
+          rt.sniffedUrls.add(details.url);
+          void handleSniffedSubtitle(details.tabId, details.url, kind).catch(() => {});
+          return;
+        }
+      }
 
-      void handleSniffedSubtitle(details.tabId, details.url, kind).catch(() => {});
+      // Path B: L3-VOD HLS Media Playlist (.m3u8) for future audio look-ahead pre-subbing (e.g. Kick VOD)
+      if (settings.subbedSync.enableVodAudioLookahead && isSniffableMediaPlaylistRequest(details.url, contentType)) {
+        const rt = getOrCreateTabRuntime(details.tabId);
+        // Prefer master playlist URL over sub-variant when first discovered
+        if (!rt.hlsMediaPlaylistUrl || /master\.m3u8/i.test(details.url)) {
+          rt.hlsMediaPlaylistUrl = details.url;
+          broadcastSessionToUi(details.tabId);
+        }
+      }
     },
     {
       urls: ['<all_urls>'],
@@ -1097,7 +1634,13 @@ export default defineBackground(() => {
         } else if (ev.type === 'OFFSCREEN_ASR_ERROR') {
           session = { ...session, lastError: ev.error };
           if (ev.fatal) {
-            session = { ...session, isCapturingAudio: false, mode: 'idle' };
+            session = {
+              ...session,
+              isCapturingAudio: false,
+              mode: 'idle',
+              liveTimeShiftActive: false,
+              liveTimeShiftSec: 0
+            };
             void closeOffscreenDocument();
           }
           void persistSession();
@@ -1108,6 +1651,8 @@ export default defineBackground(() => {
               isCapturingAudio: false,
               mode: 'idle',
               pageAudioMuted: false,
+              liveTimeShiftActive: false,
+              liveTimeShiftSec: 0,
               lastError: ev.reason
             };
             void persistSession();
@@ -1125,6 +1670,10 @@ export default defineBackground(() => {
               const targetTabId = req.tabId ?? session.activeTabId;
               const rt = targetTabId !== null ? tabRuntimes.get(targetTabId) : undefined;
               const progress = rt?.pretranslator.getProgress() ?? { translated: 0, total: 0 };
+              const bufStatus = rt?.pretranslator.getBufferStatus(
+                rt.currentPlaybackTimeMs,
+                settings.subbedSync.bufferLockLeadSec
+              );
               return {
                 ok: true,
                 status: {
@@ -1132,6 +1681,8 @@ export default defineBackground(() => {
                   settings,
                   activeTabId: targetTabId,
                   hasPrimaryVideo: Boolean(rt && rt.primaryFrameId !== null),
+                  hasVodMediaStream: Boolean(rt && (rt.hlsMediaPlaylistUrl || rt.primaryFrameId !== null)),
+                  bufferedAheadSec: bufStatus?.bufferedAheadSec ?? 0,
                   transcriptCount: rt ? rt.timeline.size() : 0,
                   availableTracks: rt ? Array.from(rt.availableTracks.values()) : [],
                   activeTrackId: rt?.activeTrackId ?? null,
@@ -1149,6 +1700,16 @@ export default defineBackground(() => {
 
             case 'STOP_LIVE_CAPTURE': {
               await stopLiveCapture();
+              return { ok: true };
+            }
+
+            case 'START_VOD_LOOKAHEAD': {
+              await startVodAudioLookahead(req.tabId);
+              return { ok: true };
+            }
+
+            case 'STOP_VOD_LOOKAHEAD': {
+              stopVodAudioLookahead(req.tabId);
               return { ok: true };
             }
 
@@ -1187,6 +1748,17 @@ export default defineBackground(() => {
 
             case 'UPDATE_SETTINGS': {
               const next = await saveSettings(req.patch);
+              await syncSettingsToAllRuntimes(next);
+              return { ok: true, settings: next };
+            }
+
+            case 'EXPORT_SETTINGS': {
+              settings = await loadSettings();
+              return { ok: true, exportedJson: exportSettingsJson(settings) };
+            }
+
+            case 'IMPORT_SETTINGS': {
+              const next = await replaceSettingsFromJson(req.rawJson);
               await syncSettingsToAllRuntimes(next);
               return { ok: true, settings: next };
             }
@@ -1364,6 +1936,7 @@ export default defineBackground(() => {
   chrome.tabs.onRemoved.addListener((tabId) => {
     const rt = tabRuntimes.get(tabId);
     if (rt) {
+      rt.vodScheduler.clear();
       rt.pretranslator.clear();
       rt.scheduler.resetSession();
       tabRuntimes.delete(tabId);
@@ -1393,6 +1966,27 @@ function safePostUi(port: chrome.runtime.Port, msg: Record<string, unknown>): vo
     port.postMessage(msg);
   } catch {
     // Port disconnected
+  }
+}
+
+async function fetchBinarySegment(
+  url: string,
+  externalSignal?: AbortSignal
+): Promise<Uint8Array | null> {
+  const timeoutSignal = AbortSignal.timeout(15_000);
+  const signal = externalSignal
+    ? AbortSignal.any([externalSignal, timeoutSignal])
+    : timeoutSignal;
+  try {
+    let res = await fetch(url, { credentials: 'omit', signal });
+    if (!res.ok && (res.status === 401 || res.status === 403)) {
+      res = await fetch(url, { credentials: 'include', signal });
+    }
+    if (!res.ok) return null;
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
   }
 }
 

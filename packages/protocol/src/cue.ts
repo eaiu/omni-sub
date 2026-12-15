@@ -6,7 +6,12 @@ export type DisplayMode = 'bilingual' | 'target-only' | 'source-only' | 'hidden'
 
 export type CueStage = 'interim' | 'draft' | 'final';
 
-export type SubtitleSourceType = 'L1_API' | 'L2_TRACK' | 'L2_SNIFF' | 'L3_ASR';
+export type SubtitleSourceType =
+  | 'L1_API'
+  | 'L2_TRACK'
+  | 'L2_SNIFF'
+  | 'L3_VOD_LOOKAHEAD'
+  | 'L3_ASR';
 
 export interface SubtitleCue {
   /** Stable segment ID shared by interim/draft/final updates for smooth in-place replacement */
@@ -66,7 +71,7 @@ export interface CacheStats {
 export interface ActiveSessionState {
   activeTabId: number | null;
   activeFrameId: number | null;
-  mode: 'idle' | 'L1' | 'L2' | 'L3_LIVE';
+  mode: 'idle' | 'L1' | 'L2' | 'L3_VOD' | 'L3_LIVE';
   isCapturingAudio: boolean;
   pageAudioMuted: boolean;
   asrEngine: string;
@@ -77,5 +82,16 @@ export interface ActiveSessionState {
   pretranslatedCount?: number;
   totalTrackCues?: number;
   cacheHitRate?: number;
+  /** Contiguous translated subtitle lead ahead of current playback position (seconds) */
+  bufferedAheadSec?: number;
+  /** True when L3-VOD audio look-ahead pre-subbing is running */
+  isVodLookaheadActive?: boolean;
+  vodLookaheadSource?: 'hls' | 'mse';
+  vodLookaheadProgress?: { doneSegments: number; totalSegments: number };
+  /** True when L3-Live synchronized audio+video time-shift is active */
+  liveTimeShiftActive?: boolean;
+  liveTimeShiftSec?: number;
+  /** Shared epoch timestamp (ms) anchoring Offscreen audio & Content video delay clocks */
+  captureStartedAtMs?: number;
   lastError?: string;
 }

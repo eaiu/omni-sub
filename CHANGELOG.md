@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- **Raw-to-Subbed Startup Buffer Lock (`LookaheadPretranslator` + Top Layer Status Pill)**: Briefly holds playback on uncached L1/L2/L3-VOD start or seek until the upcoming `8s` of bilingual subtitles are translated, then auto-resumes with zero raw-caption flicker (clickable Top Layer pill to skip anytime, `4.5s` safety timeout, and 0ms bypass on cached videos).
+- **L3-VOD Audio Look-Ahead Pre-Subbing (Zero Video Delay)**:
+  - **HLS VOD Path** (e.g., Kick replays): Sniffs `.m3u8` media playlists, resolves audio-only or lowest-bandwidth variants (`parseHlsMasterMediaStream` / `parseHlsMediaPlaylistSegments`), prefetches future segments `[t-2s, t+45s]` via `VodAudioLookaheadScheduler`, demuxes MPEG-TS ADTS AAC (`extractAdtsFromMpegTs`) or prepends `#EXT-X-MAP` init headers, decodes in ~5ms via Offscreen `AudioContext.decodeAudioData()`, transcribes with `oMLX` `verbose_json` timestamps (`transcribeWavSegmentOmlx`), and feeds directly into packed SSE translation + IndexedDB cache without delaying video or breaking 2x playback speed.
+  - **Universal MSE DASH Tap**: Passive `MAIN`-world `mse-audio-hook.content.ts` captures buffered future `audio/*` segments on captionless YouTube/Bilibili/course players into the same Offscreen decode → ASR → pre-translation pipeline.
+- **L3-Live Optional Synchronized Time-Shift Engine (6–8s Raw-to-Subbed Live)**: Combines Offscreen Web Audio `DelayNode` (`5–12s`, default `7s`) with hardware-accelerated WebCodecs H.264 `VideoTimeShiftEngine` (`VideoEncoder → FIFO → VideoDecoder` on a pointer-transparent `<canvas>`) anchored to a shared `captureStartedAtMs` epoch clock so delayed video, audio, and pre-finalized bilingual subtitles arrive in millisecond sync. Automatically probes `new VideoFrame(video)` and resets audio delay to `0s` on DRM/non-CORS streams so audio and video never diverge.
+- **3-Layer Configuration Persistence (Zero Settings Loss on Update)**:
+  - **Layer 1**: Deterministic RSA-2048 `"key"` in `manifest.json` permanently pins the unpacked Extension ID (`bkhkfieidolkogmgmfbpnoiahablbelh`) across folder renames and version upgrades, preserving `chrome.storage` and IndexedDB caches.
+  - **Layer 2**: Automatic dual storage (`chrome.storage.local` + `chrome.storage.sync` mirror & auto-recovery) with lossless `v1 → v2 → v3` migration.
+  - **Layer 3**: One-click `omnisub-config.json` JSON export/import plus optional File System Access API local config file binding (`omnisub.config.json`) that mirrors every save directly to disk.
+- **UI Controls & E2E Tests**: Added Popup VOD Look-Ahead button, live time-shift toggle, buffered-ahead indicators, SidePanel `L3点播`/time-shift badges, Options Config Persistence & Subbed-Sync cards, MPEG-TS/HLS/time-shift unit tests, and 2 new mock-`oMLX` E2E tests (L3-VOD HLS Look-Ahead + Buffer Lock and L3-Live 3-Track Clock Sync).
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

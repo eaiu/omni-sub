@@ -234,3 +234,158 @@ export class OmlxChunkedHttpProvider implements IAsrProvider {
     };
   }
 }
+
+export interface TranscribeWavSegmentParams {
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  languageHint: LangCode;
+  hotwords?: string[];
+  wavBytes: Uint8Array;
+  segmentId: string;
+  segmentStartMs: number;
+  segmentEndMs: number;
+  signal?: AbortSignal;
+}
+
+export interface TranscribedSegmentCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  sourceText: string;
+  sourceLang: LangCode;
+}
+
+/**
+ * One-shot HTTP WAV transcription for L3-VOD Audio Look-Ahead segments.
+ * Uses `verbose_json` when supported by oMLX to obtain sub-segment timestamps, and falls back
+ * gracefully to proportional sentence splitting when only plain `{ text }` JSON is returned.
+ */
+export async function transcribeWavSegmentOmlx(
+  params: TranscribeWavSegmentParams
+): Promise<TranscribedSegmentCue[]> {
+  const endpoint = `${params.baseUrl.trim().replace(/\/+$/, '')}/v1/audio/transcriptions`;
+  const biasWords = (params.hotwords ?? [])
+    .map((w) => w.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+
+  const attemptOnce = async (): Promise<TranscribedSegmentCue[]> => {
+    const form = new FormData();
+    const wavBlob = new Blob([params.wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+    form.append('file', wavBlob, `${params.segmentId}.wav`);
+    form.append('model', params.model);
+    form.append('response_format', 'verbose_json');
+    if (params.languageHint === 'en' || params.languageHint === 'zh') {
+      form.append('language', params.languageHint);
+    }
+    if (biasWords.length > 0) {
+      form.append('prompt', `Vocabulary: ${biasWords.join(', ')}.`);
+    }
+
+    const headers: Record<string, string> = {};
+    if (params.apiKey?.trim()) {
+      headers['Authorization'] = `Bearer ${params.apiKey.trim()}`;
+    }
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal: params.signal
+    });
+
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}: ${body.slice(0, 180)}`);
+    }
+
+    const json = (await resp.json()) as {
+      text?: string;
+      language?: string;
+      segments?: Array<{ start?: number; end?: number; text?: string }>;
+    };
+
+    const lang: LangCode = json.language?.toLowerCase().startsWith('zh')
+      ? 'zh'
+      : json.language?.toLowerCase().startsWith('en')
+        ? 'en'
+        : params.languageHint;
+
+    const totalSpan = Math.max(500, params.segmentEndMs - params.segmentStartMs);
+
+    // Path A: Server returned timestamped verbose_json segments
+    if (Array.isArray(json.segments) && json.segments.length > 0) {
+      const out: TranscribedSegmentCue[] = [];
+      for (let i = 0; i < json.segments.length; i++) {
+        const seg = json.segments[i]!;
+        const subLines = splitBatchIntoSubtitleSegments(seg.text ?? '');
+        if (subLines.length === 0) continue;
+        const relStart = typeof seg.start === 'number' ? Math.max(0, Math.round(seg.start * 1000)) : 0;
+        const relEnd =
+          typeof seg.end === 'number' && seg.end > (seg.start ?? 0)
+            ? Math.min(totalSpan, Math.round(seg.end * 1000))
+            : Math.min(totalSpan, relStart + 2500);
+        const subSpan = Math.max(400, relEnd - relStart);
+        const step = Math.round(subSpan / subLines.length);
+        subLines.forEach((line, subIdx) => {
+          const st = params.segmentStartMs + relStart + subIdx * step;
+          const en =
+            subIdx === subLines.length - 1
+              ? params.segmentStartMs + relEnd
+              : st + Math.max(400, step);
+          out.push({
+            id: `${params.segmentId}-s${i}-${subIdx}`,
+            startMs: st,
+            endMs: Math.max(st + 400, en),
+            sourceText: line,
+            sourceLang: lang
+          });
+        });
+      }
+      if (out.length > 0) return out;
+    }
+
+    // Path B: Plain `{ text }` JSON -> split cleanly and distribute proportionally across segment window
+    const lines = splitBatchIntoSubtitleSegments(json.text ?? '');
+    if (lines.length === 0) return [];
+
+    const totalChars = lines.reduce((acc, s) => acc + Math.max(1, s.length), 0);
+    let cursorMs = params.segmentStartMs;
+    return lines.map((line, idx) => {
+      const weight = Math.max(1, line.length) / totalChars;
+      const startMs = cursorMs;
+      const endMs =
+        idx === lines.length - 1
+          ? params.segmentEndMs
+          : Math.min(params.segmentEndMs, startMs + Math.max(450, Math.round(totalSpan * weight)));
+      cursorMs = endMs;
+      return {
+        id: `${params.segmentId}-${idx}`,
+        startMs,
+        endMs: Math.max(startMs + 400, endMs),
+        sourceText: line,
+        sourceLang: lang
+      };
+    });
+  };
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      return await attemptOnce();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= 2 || !isRetryableAsrError(err) || params.signal?.aborted) {
+        throw err;
+      }
+      if (params.signal) {
+        await sleepAbortable(250 * 2 ** attempt, params.signal);
+      } else {
+        await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
+      }
+    }
+  }
+  throw lastErr;
+}

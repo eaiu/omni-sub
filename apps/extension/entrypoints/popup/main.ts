@@ -10,9 +10,15 @@ import type {
 const healthBadge = document.getElementById('healthBadge') as HTMLSpanElement;
 const toggleCaptureBtn = document.getElementById('toggleCaptureBtn') as HTMLButtonElement;
 const toggleCaptureLabel = document.getElementById('toggleCaptureLabel') as HTMLSpanElement;
+const toggleVodLookaheadBtn = document.getElementById('toggleVodLookaheadBtn') as HTMLButtonElement;
+const toggleVodLookaheadLabel = document.getElementById(
+  'toggleVodLookaheadLabel'
+) as HTMLSpanElement;
 const errorBanner = document.getElementById('errorBanner') as HTMLDivElement;
 const modePill = document.getElementById('modePill') as HTMLSpanElement;
 const sessionInfo = document.getElementById('sessionInfo') as HTMLSpanElement;
+const liveTimeShiftToggle = document.getElementById('liveTimeShiftToggle') as HTMLInputElement;
+const liveTimeShiftLabel = document.getElementById('liveTimeShiftLabel') as HTMLSpanElement;
 const mutePageToggle = document.getElementById('mutePageToggle') as HTMLInputElement;
 const nativeTrackCard = document.getElementById('nativeTrackCard') as HTMLElement;
 const pretranslateProgress = document.getElementById('pretranslateProgress') as HTMLSpanElement;
@@ -55,35 +61,87 @@ function renderProgress(translated: number, total: number): void {
   pretranslateBar.style.width = `${pct}%`;
 }
 
+function renderSessionSummary(
+  session: ActiveSessionState,
+  opts: {
+    isLiveOnThisTab: boolean;
+    hasPrimaryVideo: boolean;
+    transcriptCount: number;
+    bufferedAheadSec: number;
+    configuredShiftSec: number;
+  }
+): void {
+  const leadSec = Math.max(0, Math.round(opts.bufferedAheadSec));
+  const leadSuffix = leadSec > 0 ? ` · 缓冲 +${leadSec}s` : '';
+
+  modePill.className = 'mode-pill';
+  if (opts.isLiveOnThisTab) {
+    modePill.classList.add('mode-l3');
+    if (session.liveTimeShiftActive) {
+      const shiftSec = session.liveTimeShiftSec ?? opts.configuredShiftSec;
+      modePill.textContent = `L3 直播熟肉时移 (${shiftSec}s)`;
+    } else {
+      modePill.textContent = 'L3 实时音频';
+    }
+    sessionInfo.textContent = `已识别 ${opts.transcriptCount} 句`;
+  } else if (session.mode === 'L3_VOD' || session.isVodLookaheadActive) {
+    modePill.classList.add('mode-vod');
+    const srcTag = session.vodLookaheadSource === 'hls' ? 'HLS' : 'MSE';
+    modePill.textContent = `L3 点播超前熟肉 (${srcTag})`;
+    const prog = session.vodLookaheadProgress;
+    if (prog && prog.totalSegments > 0) {
+      sessionInfo.textContent = `已缓冲 +${leadSec}s · 分片 ${prog.doneSegments}/${prog.totalSegments}`;
+    } else {
+      sessionInfo.textContent = `已缓冲 +${leadSec}s · ${opts.transcriptCount} 句`;
+    }
+  } else if (session.mode === 'L1') {
+    modePill.classList.add('mode-l1');
+    modePill.textContent = 'L1 原生直采 (0延迟)';
+    sessionInfo.textContent = `${session.activeTrackLabel ?? '已挂载原生字幕'}${leadSuffix}`;
+  } else if (session.mode === 'L2') {
+    modePill.classList.add('mode-l2');
+    modePill.textContent = 'L2 字幕嗅探 (0延迟)';
+    sessionInfo.textContent = `${session.activeTrackLabel ?? '已嗅探外挂字幕'}${leadSuffix}`;
+  } else {
+    modePill.textContent = '待机';
+    sessionInfo.textContent = opts.hasPrimaryVideo
+      ? '已检测到主视频'
+      : '未检测到视频（仍可抓音频）';
+  }
+}
+
 function renderStatus(status: UiStatusResponse): void {
   currentStatus = status;
   const isLiveOnThisTab =
     status.session.isCapturingAudio && status.session.activeTabId === currentTabId;
+  const isVodActive = Boolean(
+    status.session.mode === 'L3_VOD' || status.session.isVodLookaheadActive
+  );
+  const hasNativeTrackActive = status.session.mode === 'L1' || status.session.mode === 'L2';
 
   toggleCaptureBtn.classList.toggle('active', isLiveOnThisTab);
   toggleCaptureLabel.textContent = isLiveOnThisTab
     ? '停止 L3 实时音频识别'
     : '开启 L3 实时音频识别 (无字幕兜底)';
 
-  modePill.className = 'mode-pill';
-  if (isLiveOnThisTab) {
-    modePill.classList.add('mode-l3');
-    modePill.textContent = 'L3 实时音频';
-    sessionInfo.textContent = `已识别 ${status.transcriptCount} 句`;
-  } else if (status.session.mode === 'L1') {
-    modePill.classList.add('mode-l1');
-    modePill.textContent = 'L1 原生直采 (0延迟)';
-    sessionInfo.textContent = status.session.activeTrackLabel ?? '已挂载原生字幕';
-  } else if (status.session.mode === 'L2') {
-    modePill.classList.add('mode-l2');
-    modePill.textContent = 'L2 字幕嗅探 (0延迟)';
-    sessionInfo.textContent = status.session.activeTrackLabel ?? '已嗅探外挂字幕';
-  } else {
-    modePill.textContent = '待机';
-    sessionInfo.textContent = status.hasPrimaryVideo
-      ? '已检测到主视频'
-      : '未检测到视频（仍可抓音频）';
-  }
+  const showVodBtn =
+    isVodActive ||
+    (Boolean(status.hasVodMediaStream || status.hasPrimaryVideo) &&
+      !hasNativeTrackActive &&
+      !isLiveOnThisTab);
+  toggleVodLookaheadBtn.classList.toggle('hidden', !showVodBtn);
+  toggleVodLookaheadBtn.classList.toggle('active', isVodActive);
+  toggleVodLookaheadLabel.textContent = isVodActive
+    ? '停止点播音轨超前熟肉'
+    : '开启点播音轨超前熟肉 (不延画面)';
+
+  renderSessionSummary(status.session, {
+    isLiveOnThisTab,
+    hasPrimaryVideo: status.hasPrimaryVideo,
+    transcriptCount: status.transcriptCount,
+    bufferedAheadSec: status.bufferedAheadSec ?? status.session.bufferedAheadSec ?? 0,
+    configuredShiftSec: status.settings.subbedSync.liveTimeShiftSec
+  });
 
   // Native tracks card (L1 / L2)
   if (status.availableTracks.length > 0) {
@@ -113,6 +171,9 @@ function renderStatus(status: UiStatusResponse): void {
   } else {
     nativeTrackCard.classList.add('hidden');
   }
+
+  liveTimeShiftToggle.checked = status.settings.subbedSync.enableLiveTimeShift;
+  liveTimeShiftLabel.textContent = `直播熟肉时移同步 (延迟 ${status.settings.subbedSync.liveTimeShiftSec}s，声画字对齐)`;
 
   mutePageToggle.checked = status.session.pageAudioMuted;
   mutePageToggle.disabled = !isLiveOnThisTab;
@@ -161,7 +222,7 @@ async function refresh(): Promise<void> {
   }
 }
 
-// Subscribe to live pre-translation progress updates while Popup is open
+// Subscribe to live pre-translation & VOD look-ahead progress updates while Popup is open
 const uiPort = chrome.runtime.connect({ name: 'omnisub-ui' });
 uiPort.onMessage.addListener((msg: { type: string; tabId?: number; session?: ActiveSessionState }) => {
   if (msg.type === 'SESSION_STATUS' && msg.session && msg.tabId === currentTabId) {
@@ -170,6 +231,18 @@ uiPort.onMessage.addListener((msg: { type: string; tabId?: number; session?: Act
       msg.session.totalTrackCues !== undefined
     ) {
       renderProgress(msg.session.pretranslatedCount, msg.session.totalTrackCues);
+    }
+    if (currentStatus) {
+      const isLiveOnThisTab =
+        msg.session.isCapturingAudio && msg.session.activeTabId === currentTabId;
+      renderSessionSummary(msg.session, {
+        isLiveOnThisTab,
+        hasPrimaryVideo: currentStatus.hasPrimaryVideo,
+        transcriptCount: currentStatus.transcriptCount,
+        bufferedAheadSec:
+          msg.session.bufferedAheadSec ?? currentStatus.bufferedAheadSec ?? 0,
+        configuredShiftSec: currentStatus.settings.subbedSync.liveTimeShiftSec
+      });
     }
   }
 });
@@ -218,6 +291,32 @@ toggleCaptureBtn.addEventListener('click', async () => {
   }
 });
 
+toggleVodLookaheadBtn.addEventListener('click', async () => {
+  if (currentTabId === null) {
+    showError('无法获取当前标签页');
+    return;
+  }
+
+  toggleVodLookaheadBtn.disabled = true;
+  showError();
+  try {
+    const isVodActive = Boolean(
+      currentStatus?.session.mode === 'L3_VOD' || currentStatus?.session.isVodLookaheadActive
+    );
+    const resp = isVodActive
+      ? await rpc({ type: 'STOP_VOD_LOOKAHEAD', tabId: currentTabId })
+      : await rpc({ type: 'START_VOD_LOOKAHEAD', tabId: currentTabId });
+    if (!resp.ok) {
+      showError(resp.error);
+    }
+  } catch (err) {
+    showError(err instanceof Error ? err.message : String(err));
+  } finally {
+    toggleVodLookaheadBtn.disabled = false;
+    await refresh();
+  }
+});
+
 trackSelect.addEventListener('change', async () => {
   if (currentTabId === null) return;
   showError();
@@ -235,6 +334,25 @@ trackSelect.addEventListener('change', async () => {
     }
   }
   await refresh();
+});
+
+liveTimeShiftToggle.addEventListener('change', async () => {
+  if (!currentStatus) return;
+  liveTimeShiftToggle.disabled = true;
+  try {
+    await rpc({
+      type: 'UPDATE_SETTINGS',
+      patch: {
+        subbedSync: {
+          ...currentStatus.settings.subbedSync,
+          enableLiveTimeShift: liveTimeShiftToggle.checked
+        }
+      }
+    });
+  } finally {
+    liveTimeShiftToggle.disabled = false;
+    await refresh();
+  }
 });
 
 mutePageToggle.addEventListener('change', async () => {

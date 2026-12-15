@@ -16,6 +16,13 @@ import {
   type UiResponse
 } from '@omni-sub/protocol';
 import { recommendPromptPreset } from '@omni-sub/providers-mt';
+import {
+  bindLocalConfigFile,
+  getBoundConfigFileName,
+  readBoundLocalConfigFile,
+  supportsLocalConfigBinding,
+  syncConfigToBoundFile
+} from '../../lib/config-file-sync.js';
 
 const el = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
@@ -48,6 +55,15 @@ const domainHintSelect = el<HTMLSelectElement>('domainHintSelect');
 const customPromptField = el<HTMLLabelElement>('customPromptField');
 const customPromptInput = el<HTMLTextAreaElement>('customPromptInput');
 
+// Config Persistence DOM
+const extensionIdPill = el<HTMLSpanElement>('extensionIdPill');
+const exportConfigBtn = el<HTMLButtonElement>('exportConfigBtn');
+const importConfigBtn = el<HTMLButtonElement>('importConfigBtn');
+const importConfigFile = el<HTMLInputElement>('importConfigFile');
+const bindConfigFileBtn = el<HTMLButtonElement>('bindConfigFileBtn');
+const reloadBoundFileBtn = el<HTMLButtonElement>('reloadBoundFileBtn');
+const boundFileStatusText = el<HTMLParagraphElement>('boundFileStatusText');
+
 const fontSizeInput = el<HTMLInputElement>('fontSizeInput');
 const targetScaleInput = el<HTMLInputElement>('targetScaleInput');
 const bgOpacityInput = el<HTMLInputElement>('bgOpacityInput');
@@ -61,6 +77,12 @@ const enableBatchTranslationInput = el<HTMLInputElement>('enableBatchTranslation
 const batchSizeInput = el<HTMLInputElement>('batchSizeInput');
 const enableBackgroundPrefetchInput = el<HTMLInputElement>('enableBackgroundPrefetchInput');
 const enableModelWarmupInput = el<HTMLInputElement>('enableModelWarmupInput');
+const enableBufferLockInput = el<HTMLInputElement>('enableBufferLockInput');
+const bufferLockLeadSecInput = el<HTMLInputElement>('bufferLockLeadSecInput');
+const enableVodAudioLookaheadInput = el<HTMLInputElement>('enableVodAudioLookaheadInput');
+const vodAudioLookaheadSecInput = el<HTMLInputElement>('vodAudioLookaheadSecInput');
+const enableLiveTimeShiftInput = el<HTMLInputElement>('enableLiveTimeShiftInput');
+const liveTimeShiftSecInput = el<HTMLInputElement>('liveTimeShiftSecInput');
 const cacheStatsText = el<HTMLParagraphElement>('cacheStatsText');
 const warmupBtn = el<HTMLButtonElement>('warmupBtn');
 const clearCacheBtn = el<HTMLButtonElement>('clearCacheBtn');
@@ -84,6 +106,7 @@ interface CandidateEntry {
 }
 
 let currentSettings: OmniSubSettings = { ...DEFAULT_SETTINGS };
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let benchCandidates: CandidateEntry[] = [
   {
     spec: { model: 'Hy-MT3-7B-MLX-6bit', preset: 'hy-mt3', engine: 'omlx-openai' },
@@ -172,6 +195,14 @@ function populateForm(s: OmniSubSettings): void {
   batchSizeInput.value = String(s.batchSize);
   enableBackgroundPrefetchInput.checked = s.enableBackgroundPrefetch;
   enableModelWarmupInput.checked = s.enableModelWarmup;
+
+  enableBufferLockInput.checked = s.subbedSync.enableBufferLock;
+  bufferLockLeadSecInput.value = String(s.subbedSync.bufferLockLeadSec);
+  enableVodAudioLookaheadInput.checked = s.subbedSync.enableVodAudioLookahead;
+  vodAudioLookaheadSecInput.value = String(s.subbedSync.vodAudioLookaheadSec);
+  enableLiveTimeShiftInput.checked = s.subbedSync.enableLiveTimeShift;
+  liveTimeShiftSecInput.value = String(s.subbedSync.liveTimeShiftSec);
+
   glossaryInput.value = serializeGlossary(s.glossary);
 }
 
@@ -223,13 +254,30 @@ function collectPatch(): Partial<OmniSubSettings> {
     batchSize: Math.max(2, Math.min(12, Math.round(Number(batchSizeInput.value) || 6))),
     enableBackgroundPrefetch: enableBackgroundPrefetchInput.checked,
     enableModelWarmup: enableModelWarmupInput.checked,
+    subbedSync: {
+      ...currentSettings.subbedSync,
+      enableBufferLock: enableBufferLockInput.checked,
+      bufferLockLeadSec: Math.max(4, Math.min(20, Math.round(Number(bufferLockLeadSecInput.value) || 8))),
+      enableVodAudioLookahead: enableVodAudioLookaheadInput.checked,
+      vodAudioLookaheadSec: Math.max(
+        15,
+        Math.min(120, Math.round(Number(vodAudioLookaheadSecInput.value) || 45))
+      ),
+      enableLiveTimeShift: enableLiveTimeShiftInput.checked,
+      liveTimeShiftSec: Math.max(5, Math.min(12, Math.round(Number(liveTimeShiftSecInput.value) || 7)))
+    },
     glossary: parseGlossary(glossaryInput.value)
   };
 }
 
-function showSavedToast(): void {
+function showSavedToast(text = '已保存并热生效'): void {
+  saveToast.textContent = text;
   saveToast.classList.remove('hidden');
-  setTimeout(() => saveToast.classList.add('hidden'), 2000);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    saveToast.classList.add('hidden');
+  }, 2400);
 }
 
 function renderBenchCandidates(): void {
@@ -409,7 +457,8 @@ function renderBenchmarkReport(report: BenchmarkRunReport): void {
       const resp = await rpc({ type: 'UPDATE_SETTINGS', patch });
       if (resp.ok && 'settings' in resp) {
         populateForm(resp.settings);
-        showSavedToast();
+        const synced = await syncConfigToBoundFile(resp.settings, false);
+        showSavedToast(synced ? '已切换并同步至本机配置' : '已保存并热生效');
       }
     });
     actionTd.appendChild(applyBtn);
@@ -461,6 +510,31 @@ function renderBenchmarkReport(report: BenchmarkRunReport): void {
   }
 }
 
+async function refreshBoundFileUi(): Promise<void> {
+  if (!supportsLocalConfigBinding()) {
+    bindConfigFileBtn.classList.add('hidden');
+    reloadBoundFileBtn.classList.add('hidden');
+    return;
+  }
+  const boundName = await getBoundConfigFileName();
+  if (boundName) {
+    boundFileStatusText.textContent = `已绑定本机配置文件：${boundName} ✓（每次保存配置时自动同步落盘）`;
+    reloadBoundFileBtn.classList.remove('hidden');
+  } else {
+    reloadBoundFileBtn.classList.add('hidden');
+  }
+}
+
+function triggerJsonDownload(filename: string, rawJson: string): void {
+  const blob = new Blob([rawJson], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // Event listeners
 promptPresetSelect.addEventListener('change', () => {
   customPromptField.classList.toggle('hidden', promptPresetSelect.value !== 'custom');
@@ -477,7 +551,76 @@ saveBtn.addEventListener('click', async () => {
   const resp = await rpc({ type: 'UPDATE_SETTINGS', patch: collectPatch() });
   if (resp.ok && 'settings' in resp) {
     populateForm(resp.settings);
-    showSavedToast();
+    const synced = await syncConfigToBoundFile(resp.settings, true);
+    showSavedToast(synced ? '已保存并同步至本机配置文件' : '已保存并热生效');
+  }
+});
+
+exportConfigBtn.addEventListener('click', async () => {
+  // Save any unsaved edits first so export reflects what user sees
+  await rpc({ type: 'UPDATE_SETTINGS', patch: collectPatch() });
+  const resp = await rpc({ type: 'EXPORT_SETTINGS' });
+  if (resp.ok && 'exportedJson' in resp) {
+    triggerJsonDownload('omnisub-config.json', resp.exportedJson);
+    showSavedToast('已导出 omnisub-config.json');
+  } else if (!resp.ok) {
+    alert(`导出失败：${resp.error}`);
+  }
+});
+
+importConfigBtn.addEventListener('click', () => {
+  importConfigFile.value = '';
+  importConfigFile.click();
+});
+
+importConfigFile.addEventListener('change', async () => {
+  const file = importConfigFile.files?.[0];
+  if (!file) return;
+  try {
+    const rawJson = await file.text();
+    const resp = await rpc({ type: 'IMPORT_SETTINGS', rawJson });
+    if (resp.ok && 'settings' in resp) {
+      populateForm(resp.settings);
+      await syncConfigToBoundFile(resp.settings, false);
+      showSavedToast(`已导入 ${file.name} 并热生效`);
+    } else if (!resp.ok) {
+      alert(`导入失败：${resp.error}`);
+    }
+  } catch (err) {
+    alert(`读取配置文件失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+});
+
+bindConfigFileBtn.addEventListener('click', async () => {
+  try {
+    const saveResp = await rpc({ type: 'UPDATE_SETTINGS', patch: collectPatch() });
+    const latest =
+      saveResp.ok && 'settings' in saveResp ? saveResp.settings : currentSettings;
+    const filename = await bindLocalConfigFile(latest);
+    await refreshBoundFileUi();
+    showSavedToast(`已绑定并写入 ${filename}`);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return;
+    alert(`绑定本机配置文件失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+});
+
+reloadBoundFileBtn.addEventListener('click', async () => {
+  try {
+    const rawJson = await readBoundLocalConfigFile();
+    if (!rawJson) {
+      alert('未能读取已绑定的本机配置文件（可能未授权或文件已移动）');
+      return;
+    }
+    const resp = await rpc({ type: 'IMPORT_SETTINGS', rawJson });
+    if (resp.ok && 'settings' in resp) {
+      populateForm(resp.settings);
+      showSavedToast('已从绑定配置文件恢复');
+    } else if (!resp.ok) {
+      alert(`恢复失败：${resp.error}`);
+    }
+  } catch (err) {
+    alert(`读取绑定配置文件失败：${err instanceof Error ? err.message : String(err)}`);
   }
 });
 
@@ -568,11 +711,15 @@ clearCacheBtn.addEventListener('click', async () => {
 
 // Initial load
 void (async () => {
+  if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
+    extensionIdPill.textContent = `ID 已锁定 · ${chrome.runtime.id}`;
+  }
   const resp = await rpc({ type: 'GET_SETTINGS' });
   if (resp.ok && 'settings' in resp) {
     populateForm(resp.settings);
   }
   renderBenchCandidates();
+  void refreshBoundFileUi();
   void refreshCacheStats();
   void discoverModels();
 })();

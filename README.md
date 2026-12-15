@@ -8,15 +8,15 @@
 
 ## 核心能力
 
-- **L1/L2 原生直采与全站嗅探（0 延迟）**：自动静默捕获 YouTube / B站字幕、HTML5 `<track>` 及全站 `.vtt` / `.srt` / HLS 字幕；智能合并微碎片字幕，采用 **打包流式批翻（4x–8x 吞吐）+ 三级前瞻/后台全片预翻 + IndexedDB 持久缓存（重刷 0ms 秒开）**。
-- **L3 实时音频兜底（自愈架构）**：适配 Kick 直播/回放与无字幕视频，100ms 低延迟 AudioWorklet + 自适应降噪 VAD + 重叠词去重，支持 503 退避重试、WS 断线自动重连与 WS → HTTP 无缝降级。
-- **本地模型预热、热切换与测速**：自动发现本机 `oMLX` 模型并静默预热消除冷启动延迟，内置 Benchmark 测速台对比 TTFT、P95 与译文质量，一键切换主力模型。
-- **现代渲染体验**：Shadow DOM + Top Layer 防遮挡、全屏与无视频视口自适应、可检索侧边栏字幕本（导出 SRT / Markdown）与 Document PiP 悬浮字幕窗。
+- **L1/L2 熟肉起播缓冲锁与零等待缓存**：自动捕获 YouTube / B站原生字幕、HTML5 `<track>` 及全站 `.vtt`/`.srt`/HLS 字幕；起播/拖拽短暂缓冲前方 8s 译文即自动续播（点击胶囊可跳过），配合 **打包流式批翻（4x–8x 吞吐）+ IndexedDB 持久缓存（重刷 0ms 秒开）**。
+- **L3 点播音轨超前预制熟肉 & 直播音画时移**：无字幕点播/Kick 回放通过 HLS/MSE 提前解轨识别未来 45s 音轨（**不延迟画面、支持倍速**）；真直播支持可选 **6–8s 硬件 WebCodecs + Web Audio 音画字同步时移**（DRM/跨域自动退回 0 延迟防错位）。
+- **三层配置持久化（更新不丢配置）**：固定扩展 ID（覆盖/换目录解压自动保留配置与缓存）+ Chrome Sync 自动镜像 + 一键 JSON 导入/导出及本机 `omnisub.config.json` 自动落盘同步。
+- **本地模型热切换与现代渲染**：自动发现并预热本机 `oMLX` 模型，内置 Benchmark 测速台；Shadow DOM + Top Layer 防遮挡、侧边栏可检索字幕本（导出 SRT / Markdown）与 Document PiP 悬浮窗。
 
 ## 快速开始
 
 1. **获取扩展**：前往 [Releases](https://github.com/eaiu/omni-sub/releases) 下载最新 `omni-sub-*-chrome-mv3.zip` 并解压（或按下方命令本地构建）。
-2. **加载到浏览器**：打开 `chrome://extensions` → 开启 **开发者模式** → **加载已解压的扩展程序** → 选择解压目录（或 `apps/extension/.output/chrome-mv3`）。
+2. **加载到浏览器**：打开 `chrome://extensions` → 开启 **开发者模式** → **加载已解压的扩展程序** → 选择解压目录（扩展 ID 固定为 `bkhkfieidolkogmgmfbpnoiahablbelh`，后续版本解压更新自动保留配置）。
 3. **连接本机 oMLX**：启动本机 `oMLX`（默认 `http://127.0.0.1:8000`），打开扩展 **选项页** 测试连接、测速并选择主力模型。
 
 ## 快捷键

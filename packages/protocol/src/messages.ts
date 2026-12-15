@@ -44,6 +44,21 @@ export type ContentToBgMessage =
       rawBody: string;
       url: string;
     }
+  | { type: 'BUFFER_LOCK_SKIPPED' }
+  | {
+      type: 'MSE_AUDIO_SEGMENT';
+      mimeType: string;
+      startMs: number;
+      endMs: number;
+      isInit: boolean;
+      dataBase64: string;
+    }
+  | {
+      type: 'LIVE_TIMESHIFT_STATUS';
+      active: boolean;
+      delaySec: number;
+      reason?: string;
+    }
   | { type: 'REQUEST_OPEN_PIP' }
   | { type: 'PING'; ts: number };
 
@@ -63,6 +78,21 @@ export type BgToContentMessage =
       language: string;
       url: string;
     }
+  | {
+      type: 'BUFFER_LOCK_STATE';
+      active: boolean;
+      readyCues: number;
+      totalCues: number;
+      label?: string;
+      timeoutMs?: number;
+    }
+  | { type: 'SET_MSE_TAP_ENABLED'; enabled: boolean }
+  | {
+      type: 'CONFIGURE_LIVE_TIMESHIFT';
+      enabled: boolean;
+      delaySec: number;
+      captureStartedAtMs: number;
+    }
   | { type: 'SESSION_STATUS'; session: ActiveSessionState }
   | { type: 'PONG'; ts: number };
 
@@ -74,9 +104,18 @@ export type BgToOffscreenMessage =
       streamId: string;
       settings: OmniSubSettings;
       mutePageAudio: boolean;
+      liveTimeShiftSec: number;
+      captureStartedAtMs: number;
     }
   | { type: 'OFFSCREEN_STOP_CAPTURE' }
   | { type: 'OFFSCREEN_SET_MUTE_PAGE'; muted: boolean }
+  | { type: 'OFFSCREEN_SET_TIME_SHIFT'; delaySec: number }
+  | {
+      type: 'OFFSCREEN_DECODE_AUDIO_SEGMENT';
+      requestId: string;
+      dataBase64: string;
+      mimeType: string;
+    }
   | { type: 'OFFSCREEN_UPDATE_SETTINGS'; settings: OmniSubSettings };
 
 export type OffscreenToBgMessage =
@@ -108,11 +147,15 @@ export type UiRequest =
   | { type: 'GET_STATUS'; tabId?: number }
   | { type: 'START_LIVE_CAPTURE'; tabId: number; streamId?: string }
   | { type: 'STOP_LIVE_CAPTURE' }
+  | { type: 'START_VOD_LOOKAHEAD'; tabId: number }
+  | { type: 'STOP_VOD_LOOKAHEAD'; tabId: number }
   | { type: 'TOGGLE_MUTE_PAGE'; muted: boolean }
   | { type: 'SELECT_SUBTITLE_TRACK'; tabId: number; trackId: string }
   | { type: 'DISABLE_NATIVE_TRACK'; tabId: number }
   | { type: 'GET_SETTINGS' }
   | { type: 'UPDATE_SETTINGS'; patch: Partial<OmniSubSettings> }
+  | { type: 'EXPORT_SETTINGS' }
+  | { type: 'IMPORT_SETTINGS'; rawJson: string }
   | { type: 'FETCH_OMLX_MODELS'; baseUrl?: string; apiKey?: string }
   | { type: 'HEALTH_CHECK'; baseUrl?: string; apiKey?: string }
   | { type: 'WARMUP_MODEL' }
@@ -137,6 +180,8 @@ export interface UiStatusResponse {
   settings: OmniSubSettings;
   activeTabId: number | null;
   hasPrimaryVideo: boolean;
+  hasVodMediaStream?: boolean;
+  bufferedAheadSec?: number;
   transcriptCount: number;
   availableTracks: CaptionTrackInfo[];
   activeTrackId: string | null;
@@ -148,6 +193,7 @@ export interface UiStatusResponse {
 export type UiResponse =
   | { ok: true; status: UiStatusResponse }
   | { ok: true; settings: OmniSubSettings }
+  | { ok: true; exportedJson: string }
   | { ok: true; models: DiscoveredModel[] }
   | { ok: true; health: HealthCheckResult }
   | { ok: true; cacheStats: CacheStats }

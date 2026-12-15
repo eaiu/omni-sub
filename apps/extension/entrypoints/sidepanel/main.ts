@@ -88,7 +88,9 @@ function renderList(): void {
           ? 'L2嗅探'
           : cue.sourceType === 'L2_TRACK'
             ? 'L2'
-            : 'L3';
+            : cue.sourceType === 'L3_VOD_LOOKAHEAD'
+              ? 'L3点播'
+              : 'L3';
     timeEl.textContent =
       cue.latencyMs !== undefined && cue.latencyMs > 0
         ? `[${formatClockTime(cue.startMs)}] · ${sourceTag} · ${cue.latencyMs}ms`
@@ -133,7 +135,13 @@ function updateSessionBadge(session: ActiveSessionState): void {
   livePill.className = 'pill';
   if (session.isCapturingAudio) {
     livePill.classList.add('live');
-    livePill.textContent = `L3 实时识别 · ${session.mtModel}`;
+    livePill.textContent = session.liveTimeShiftActive
+      ? `L3 直播时移 ${session.liveTimeShiftSec ?? 7}s · ${session.mtModel}`
+      : `L3 实时识别 · ${session.mtModel}`;
+  } else if (session.mode === 'L3_VOD' || session.isVodLookaheadActive) {
+    livePill.classList.add('l2');
+    const lead = Math.max(0, Math.round(session.bufferedAheadSec ?? 0));
+    livePill.textContent = `L3 点播超前熟肉 +${lead}s`;
   } else if (session.mode === 'L1') {
     livePill.classList.add('l1');
     const prog =
